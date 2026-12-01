@@ -23,6 +23,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+use futures_util::future::{AbortHandle, Abortable};
 use http::StatusCode;
 use livekit_protocol as proto;
 use livekit_runtime::{interval, sleep, Instant, JoinHandle};
@@ -139,7 +140,42 @@ struct SignalInner {
 pub struct SignalClient {
     inner: Arc<SignalInner>,
     emitter: SignalEmitter,
-    handle: Mutex<Option<JoinHandle<()>>>,
+    handle: Mutex<Option<SignalTask>>,
+}
+
+/// The running [`signal_task`]. It holds its own reference to the client's internals, and
+/// with them the WebSocket, so a dropped client has to stop it to let the connection go.
+struct SignalTask {
+    join: JoinHandle<()>,
+    abort: AbortHandle,
+}
+
+fn spawn_signal_task(
+    inner: Arc<SignalInner>,
+    emitter: SignalEmitter,
+    events: mpsc::UnboundedReceiver<Box<proto::signal_response::Message>>,
+) -> SignalTask {
+    // Abortable rather than a runtime abort: this fork supports several runtimes, and
+    // aborting needs no runtime context, so it is safe from Drop.
+    let (abort, registration) = AbortHandle::new_pair();
+    let join = livekit_runtime::spawn(async move {
+        let _ = Abortable::new(signal_task(inner, emitter, events), registration).await;
+    });
+    SignalTask { join, abort }
+}
+
+/// Ends the session when the client is dropped without [`close`](SignalClient::close), as
+/// when the future that owns it is cancelled: a timed-out or abandoned `Room::connect`, or
+/// an error path that drops a session without closing it. The signal task kept answering
+/// the server's pings, so the server kept the participant in the room until it gave up on
+/// it by itself (upstream #1745). Aborting it releases the last other reference to the
+/// internals; the stream they hold aborts its socket tasks when dropped.
+impl Drop for SignalClient {
+    fn drop(&mut self) {
+        if let Some(task) = self.handle.get_mut().take() {
+            task.abort.abort();
+        }
+    }
 }
 
 impl Debug for SignalClient {
@@ -160,8 +196,7 @@ impl SignalClient {
     ) -> SignalResult<(Self, proto::JoinResponse, SignalEvents)> {
         let handle_success = |inner: Arc<SignalInner>, join_response, stream_events| {
             let (emitter, events) = mpsc::unbounded_channel();
-            let signal_task =
-                livekit_runtime::spawn(signal_task(inner.clone(), emitter.clone(), stream_events));
+            let signal_task = spawn_signal_task(inner.clone(), emitter.clone(), stream_events);
 
             (Self { inner, emitter, handle: Mutex::new(Some(signal_task)) }, join_response, events)
         };
@@ -199,11 +234,8 @@ impl SignalClient {
         self.close().await;
 
         let (reconnect_response, stream_events) = self.inner.restart().await?;
-        let signal_task = livekit_runtime::spawn(signal_task(
-            self.inner.clone(),
-            self.emitter.clone(),
-            stream_events,
-        ));
+        let signal_task =
+            spawn_signal_task(self.inner.clone(), self.emitter.clone(), stream_events);
 
         *self.handle.lock() = Some(signal_task);
         Ok(reconnect_response)
@@ -222,7 +254,7 @@ impl SignalClient {
 
         let handle = self.handle.lock().take();
         if let Some(signal_task) = handle {
-            let _ = signal_task.await;
+            let _ = signal_task.join.await;
         }
     }
 
@@ -890,5 +922,44 @@ mod tests {
             "expected RegionError with 'timed out', got: {:?}",
             err
         );
+    }
+
+    /// A client dropped without `close`, as when a `Room::connect` is cancelled, must stop
+    /// its signal task. That task holds its own reference to the internals (and with them the
+    /// WebSocket) and kept pinging the server, which then kept the participant in the room
+    /// (upstream #1745).
+    #[cfg(feature = "signal-client-tokio")]
+    #[tokio::test]
+    async fn dropping_a_client_stops_its_signal_task() {
+        let inner = Arc::new(SignalInner {
+            stream: AsyncRwLock::new(None),
+            token: Mutex::new(String::new()),
+            reconnecting: AtomicBool::new(false),
+            queue: AsyncMutex::new(Vec::new()),
+            url: String::new(),
+            options: SignalOptions::default(),
+            join_response: proto::JoinResponse {
+                ping_interval: 1,
+                ping_timeout: 60,
+                ..Default::default()
+            },
+            request_id: AtomicU32::new(1),
+            single_pc_mode_active: false,
+        });
+        // Held open, so the task can only end by being stopped.
+        let (_stream_tx, stream_events) = mpsc::unbounded_channel();
+        let (emitter, _events) = mpsc::unbounded_channel();
+        let internals = Arc::downgrade(&inner);
+        let task = spawn_signal_task(inner.clone(), emitter.clone(), stream_events);
+        let client = SignalClient { inner, emitter, handle: Mutex::new(Some(task)) };
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while internals.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the signal task kept a dropped client's internals alive");
     }
 }
