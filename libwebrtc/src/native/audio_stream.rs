@@ -20,6 +20,7 @@ use std::{
         Arc,
     },
     task::{Context, Poll, Waker},
+    time::Instant,
 };
 
 use cxx::SharedPtr;
@@ -29,6 +30,8 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use webrtc_sys::audio_track as sys_at;
 
 use crate::{audio_frame::AudioFrame, audio_track::RtcAudioTrack};
+
+type TimedFrame = (Instant, AudioFrame<'static>);
 
 pub struct NativeAudioStream {
     native_sink: SharedPtr<sys_at::ffi::NativeAudioSink>,
@@ -61,6 +64,14 @@ impl NativeAudioStream {
         self.audio_track.clone()
     }
 
+    pub async fn next_with_timestamp(&mut self) -> Option<TimedFrame> {
+        std::future::poll_fn(|cx| self.frame_queue.poll_recv(cx)).await
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.frame_queue.dropped_frames.load(Ordering::Relaxed)
+    }
+
     pub fn close(&mut self) {
         let audio = unsafe { sys_at::ffi::media_to_audio(self.audio_track.sys_handle()) };
         audio.remove_sink(&self.native_sink);
@@ -79,7 +90,7 @@ impl Stream for NativeAudioStream {
     type Item = AudioFrame<'static>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
-        self.frame_queue.poll_recv(cx)
+        self.frame_queue.poll_recv(cx).map(|item| item.map(|(_, frame)| frame))
     }
 }
 
@@ -89,12 +100,15 @@ pub struct AudioTrackObserver {
 
 impl sys_at::AudioSink for AudioTrackObserver {
     fn on_data(&self, data: &[i16], sample_rate: i32, nb_channels: usize, nb_frames: usize) {
-        self.frame_queue.push(AudioFrame {
-            data: data.to_owned().into(),
-            sample_rate: sample_rate as u32,
-            num_channels: nb_channels as u32,
-            samples_per_channel: nb_frames as u32,
-        });
+        self.frame_queue.push((
+            Instant::now(),
+            AudioFrame {
+                data: data.to_owned().into(),
+                sample_rate: sample_rate as u32,
+                num_channels: nb_channels as u32,
+                samples_per_channel: nb_frames as u32,
+            },
+        ));
     }
 }
 
@@ -111,12 +125,12 @@ enum AudioFrameQueueKind {
 }
 
 struct BoundedAudioFrameQueue {
-    producer: Mutex<Producer<AudioFrame<'static>>>,
-    consumer: Mutex<Consumer<AudioFrame<'static>>>,
+    producer: Mutex<Producer<TimedFrame>>,
+    consumer: Mutex<Consumer<TimedFrame>>,
 }
 
 struct UnboundedAudioFrameQueue {
-    frames: Mutex<VecDeque<AudioFrame<'static>>>,
+    frames: Mutex<VecDeque<TimedFrame>>,
 }
 
 impl AudioFrameQueue {
@@ -142,7 +156,7 @@ impl AudioFrameQueue {
         }
     }
 
-    fn push(&self, frame: AudioFrame<'static>) {
+    fn push(&self, frame: TimedFrame) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -157,7 +171,7 @@ impl AudioFrameQueue {
         self.wake_receiver();
     }
 
-    fn push_bounded(&self, queue: &BoundedAudioFrameQueue, mut frame: AudioFrame<'static>) {
+    fn push_bounded(&self, queue: &BoundedAudioFrameQueue, mut frame: TimedFrame) {
         loop {
             let push_result = queue.producer.lock().push(frame);
             match push_result {
@@ -169,8 +183,6 @@ impl AudioFrameQueue {
 
                     if dropped {
                         self.record_drop();
-                    } else {
-                        return;
                     }
                 }
             }
@@ -192,7 +204,7 @@ impl AudioFrameQueue {
         }
     }
 
-    fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<AudioFrame<'static>>> {
+    fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Option<TimedFrame>> {
         if let Some(frame) = self.try_pop() {
             return Poll::Ready(Some(frame));
         }
@@ -213,7 +225,7 @@ impl AudioFrameQueue {
         }
     }
 
-    fn try_pop(&self) -> Option<AudioFrame<'static>> {
+    fn try_pop(&self) -> Option<TimedFrame> {
         match &self.kind {
             AudioFrameQueueKind::Bounded(queue) => queue.consumer.lock().pop().ok(),
             AudioFrameQueueKind::Unbounded(queue) => queue.frames.lock().pop_front(),
@@ -245,17 +257,20 @@ mod tests {
     use super::AudioFrameQueue;
     use crate::audio_frame::AudioFrame;
 
-    fn test_frame(marker: i16) -> AudioFrame<'static> {
-        AudioFrame {
-            data: vec![marker].into(),
-            sample_rate: 48_000,
-            num_channels: 1,
-            samples_per_channel: 1,
-        }
+    fn test_frame(marker: i16) -> super::TimedFrame {
+        (
+            super::Instant::now(),
+            AudioFrame {
+                data: vec![marker].into(),
+                sample_rate: 48_000,
+                num_channels: 1,
+                samples_per_channel: 1,
+            },
+        )
     }
 
     fn pop_marker(queue: &AudioFrameQueue) -> Option<i16> {
-        queue.try_pop().map(|frame| frame.data[0])
+        queue.try_pop().map(|(_, frame)| frame.data[0])
     }
 
     #[test]
@@ -277,11 +292,15 @@ mod tests {
         let queue = AudioFrameQueue::new(Some(2));
 
         queue.push(test_frame(1));
-        queue.push(test_frame(2));
+        let second = test_frame(2);
+        let arrival = second.0;
+        queue.push(second);
         queue.push(test_frame(3));
 
         assert_eq!(queue.dropped_frames.load(Ordering::Relaxed), 1);
-        assert_eq!(pop_marker(&queue), Some(2));
+        let (timestamp, frame) = queue.try_pop().unwrap();
+        assert_eq!(timestamp, arrival);
+        assert_eq!(frame.data[0], 2);
         assert_eq!(pop_marker(&queue), Some(3));
         assert_eq!(pop_marker(&queue), None);
     }

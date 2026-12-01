@@ -161,7 +161,7 @@ impl NativeAudioSource {
             let ctx_ptr = Box::into_raw(ctx) as *const sys_at::SourceContext;
 
             unsafe {
-                // In the fast path, C++ never store / invoke on_complete / ctx.
+                // Only accepted submissions transfer ownership to the callback.
                 if !self.sys_handle.capture_frame(
                     chunk,
                     self.sample_rate,
@@ -170,6 +170,7 @@ impl NativeAudioSource {
                     ctx_ptr,
                     sys_at::CompleteCallback(lk_audio_source_complete),
                 ) {
+                    drop(Box::from_raw(ctx_ptr as *mut oneshot::Sender<()>));
                     return Err(RtcError {
                         error_type: RtcErrorType::InvalidState,
                         message: "failed to capture frame".to_owned(),
@@ -191,6 +192,52 @@ impl From<sys_at::ffi::AudioSourceOptions> for AudioSourceOptions {
             noise_suppression: options.noise_suppression,
             auto_gain_control: options.auto_gain_control,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_buffered_source_completes_accepted_context_and_rejects_second_writer() {
+        extern "C" fn complete(context: *const sys_at::SourceContext) {
+            let tx = unsafe { Box::from_raw(context as *mut std::sync::mpsc::Sender<()>) };
+            let _ = tx.send(());
+        }
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        let samples = vec![0; 9600]; // Fill both the queue and its notification margin.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let ctx = Box::into_raw(Box::new(tx)) as *const sys_at::SourceContext;
+        assert!(unsafe {
+            source.sys_handle.capture_frame(
+                &samples,
+                48_000,
+                1,
+                samples.len(),
+                ctx,
+                sys_at::CompleteCallback(complete),
+            )
+        });
+        // A submission larger than the entire buffer always retains caller ownership.
+        let oversized = vec![0; samples.len() + 1];
+        let (rejected_tx, rejected_rx) = std::sync::mpsc::channel::<()>();
+        let rejected = Box::into_raw(Box::new(rejected_tx));
+        let accepted = unsafe {
+            source.sys_handle.capture_frame(
+                &oversized,
+                48_000,
+                1,
+                oversized.len(),
+                rejected.cast(),
+                sys_at::CompleteCallback(complete),
+            )
+        };
+        assert!(!accepted);
+        drop(unsafe { Box::from_raw(rejected) });
+        drop(source);
+        assert!(rx.try_recv().is_ok());
+        assert!(matches!(rejected_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
     }
 }
 

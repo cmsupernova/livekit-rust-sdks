@@ -20,6 +20,7 @@ pub mod native {
         fmt::{Debug, Formatter},
         pin::Pin,
         task::{Context, Poll},
+        time::Instant,
     };
 
     use livekit_runtime::Stream;
@@ -92,6 +93,16 @@ pub mod native {
 
         pub fn close(&mut self) {
             self.handle.close()
+        }
+
+        /// Returns the sink callback's monotonic arrival time alongside the decoded PCM.
+        pub async fn next_with_timestamp(&mut self) -> Option<(Instant, AudioFrame<'static>)> {
+            self.handle.next_with_timestamp().await
+        }
+
+        /// Total sink frames discarded by this stream's bounded queue.
+        pub fn dropped_frames(&self) -> u64 {
+            self.handle.dropped_frames()
         }
     }
 

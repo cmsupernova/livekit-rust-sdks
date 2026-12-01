@@ -190,6 +190,12 @@ AudioTrackSource::InternalSource::InternalSource(
 }
 
 AudioTrackSource::InternalSource::~InternalSource() {
+  // Deleting the queue synchronizes with its running callback. Do this
+  // before destroying the buffers and without holding the callback's mutex.
+  audio_queue_.reset();
+  // A cancelled Rust capture future can leave an accepted context pending.
+  if (on_complete_)
+    on_complete_(capture_userdata_);
 }
 
 bool AudioTrackSource::InternalSource::capture_frame(

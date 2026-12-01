@@ -36,7 +36,7 @@ impl RtcAudioSource {
         fn set_audio_options(self: &Self, options: AudioSourceOptions) -> ();
         fn audio_options(self: &Self) -> AudioSourceOptions;
         fn sample_rate(self: &Self) -> u32;
-        fn num_channels(self: &Self) -> u32;
+        pub fn num_channels(self: &Self) -> u32;
     );
 }
 
