@@ -134,8 +134,13 @@ impl PeerTransport {
         let offer_sdp = offer.to_string();
         self.set_remote_description(offer).await?;
         let answer = self.peer_connection().create_answer(options).await?;
-        let answer = Self::munge_opus_nack_for_answer(&answer.to_string(), &offer_sdp)
-            .and_then(|munged| Self::parse_munged(&munged, answer.sdp_type()))
+        let mut munged = Self::munge_opus_nack_for_answer(&answer.to_string(), &offer_sdp);
+        let base = munged.as_deref().map(str::to_owned).unwrap_or_else(|| answer.to_string());
+        if let Some(with_stereo) = Self::munge_opus_stereo_for_answer(&base, &offer_sdp) {
+            munged = Some(with_stereo);
+        }
+        let answer = munged
+            .and_then(|sdp| Self::parse_munged(&sdp, answer.sdp_type()))
             .unwrap_or(answer);
         self.peer_connection().set_local_description(answer.clone()).await?;
 
@@ -266,6 +271,53 @@ impl PeerTransport {
         Self::munge_opus_nack(answer, |section| {
             section.mid().is_some_and(|mid| nack_mids.contains(&mid))
         })
+    }
+
+    /// Mirrors `stereo=1` onto Opus `a=fmtp` lines in a dual PC answer when the corresponding
+    /// audio m-section in `offer` (matched by mid) advertises `stereo=1`.
+    fn munge_opus_stereo_for_answer(answer: &str, offer: &str) -> Option<String> {
+        let offer_lines: Vec<&str> = offer.split_inclusive('\n').collect();
+        let stereo_mids: Vec<&str> = SdpSection::split(&offer_lines)
+            .filter(|section| {
+                section.is_audio() && section.opus_pts().any(|pt| section.has_stereo(pt))
+            })
+            .filter_map(SdpSection::mid)
+            .collect();
+        if stereo_mids.is_empty() {
+            return None;
+        }
+
+        let lines: Vec<&str> = answer.split_inclusive('\n').collect();
+        let mut munged = String::with_capacity(answer.len() + 32);
+        let mut changed = false;
+
+        for section in SdpSection::split(&lines) {
+            let add_stereo = section.is_audio()
+                && section.mid().is_some_and(|mid| stereo_mids.contains(&mid));
+            let pts: Vec<&str> = if add_stereo { section.opus_pts().collect() } else { Vec::new() };
+            for line in section.lines {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let suffix = &line[trimmed.len()..];
+                let matched_pt = pts.iter().copied().find(|pt| {
+                    trimmed
+                        .strip_prefix("a=fmtp:")
+                        .and_then(|rest| rest.strip_prefix(pt))
+                        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+                });
+                if matched_pt.is_some()
+                    && !trimmed.split([';', ' ', '\t']).any(|tok| tok.starts_with("stereo="))
+                {
+                    munged.push_str(trimmed);
+                    munged.push_str(";stereo=1");
+                    munged.push_str(suffix);
+                    changed = true;
+                } else {
+                    munged.push_str(line);
+                }
+            }
+        }
+
+        changed.then_some(munged)
     }
 
     /// Munge SDP to add stereo=1 to opus audio fmtp lines for single PC mode
@@ -525,6 +577,15 @@ impl<'s, 'a> SdpSection<'s, 'a> {
                     && fields.next().is_none()
             },
         )
+    }
+
+    /// Whether Opus payload type `pt` has `stereo=1` on its `a=fmtp` line.
+    fn has_stereo(self, pt: &str) -> bool {
+        self.attributes().filter_map(|attribute| attribute.strip_prefix("fmtp:")).any(|fmtp| {
+            let Some(params) = fmtp.strip_prefix(pt) else { return false };
+            params.starts_with(char::is_whitespace)
+                && params.trim_start().split(';').any(|kv| kv.trim() == "stereo=1")
+        })
     }
 }
 
@@ -895,6 +956,22 @@ a=rtpmap:0 PCMU/8000\r\n"
         let offer = sdp(&[audio_section("0", "sendonly", "")]);
         let answer = sdp(&[audio_section("0", "recvonly", "")]);
         assert_eq!(PeerTransport::munge_opus_nack_for_answer(&answer, &offer), None);
+    }
+
+    #[test]
+    fn answer_stereo_mirrors_offer_by_mid() {
+        let stereo_offer = audio_section("0", "sendonly", "")
+            .replace("useinbandfec=1", "useinbandfec=1;stereo=1");
+        let mono_offer = audio_section("1", "sendonly", "");
+        let offer = sdp(&[stereo_offer, mono_offer]);
+        let answer = sdp(&[audio_section("0", "recvonly", ""), audio_section("1", "recvonly", "")]);
+        let expected = sdp(&[
+            audio_section("0", "recvonly", "")
+                .replace("useinbandfec=1", "useinbandfec=1;stereo=1"),
+            audio_section("1", "recvonly", ""),
+        ]);
+        assert_eq!(PeerTransport::munge_opus_stereo_for_answer(&answer, &offer), Some(expected));
+        assert_eq!(PeerTransport::munge_opus_stereo_for_answer(&answer, &answer), None);
     }
 
     // The tests below run the munges on SDP that libwebrtc writes and parses. They are adapted

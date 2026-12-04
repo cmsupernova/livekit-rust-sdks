@@ -40,7 +40,7 @@
  *       -Wl,--wrap=vaCreateConfig,--wrap=vaDestroyConfig \
  *       -Wl,--wrap=vaCreateContext,--wrap=vaDestroyContext \
  *       -Wl,--wrap=vaCreateSurfaces,--wrap=vaDestroySurfaces \
- *       -Wl,--wrap=vaCreateImage,--wrap=vaDeriveImage,--wrap=vaDestroyImage \
+ *       -Wl,--wrap=vaCreateImage,--wrap=vaDeriveImage,--wrap=vaDestroyImage,--wrap=vaPutImage \
  *       -Wl,--wrap=vaBeginPicture,--wrap=vaEndPicture,--wrap=vaTerminate \
  *       -lva -lva-drm -o vaapi_h264_encoder_lifecycle_test &&
  *     ./vaapi_h264_encoder_lifecycle_test
@@ -85,6 +85,7 @@ std::set<VAConfigID> g_live_configs;
 // Destroy calls for IDs that were never created or were already destroyed.
 int g_unknown_destroys = 0;
 int g_param_buffers_created = 0;
+int g_rate_buffers_created = 0;
 
 // When positive, counts down on each parameter (or coded) buffer creation;
 // the creation that reaches zero fails without reaching the driver.
@@ -92,6 +93,8 @@ int g_fail_param_buffer_in = 0;
 int g_fail_coded_buffer_in = 0;
 // When set, the next vaEndPicture() submits the picture but reports failure.
 bool g_fail_next_end_picture = false;
+bool g_force_staging = false;
+int g_staging_uploads = 0;
 int g_injected_failures = 0;
 VASurfaceID g_render_target = VA_INVALID_SURFACE;
 
@@ -194,6 +197,8 @@ VAStatus __real_vaDeriveImage(VADisplay dpy,
                               VASurfaceID surface,
                               VAImage* image);
 VAStatus __real_vaDestroyImage(VADisplay dpy, VAImageID image);
+VAStatus __real_vaPutImage(VADisplay, VASurfaceID, VAImageID, int, int,
+                           unsigned, unsigned, int, int, unsigned, unsigned);
 VAStatus __real_vaBeginPicture(VADisplay dpy,
                                VAContextID context,
                                VASurfaceID render_target);
@@ -217,6 +222,7 @@ VAStatus __wrap_vaCreateBuffer(VADisplay dpy,
                                           num_elements, data, buf_id);
   if (status == VA_STATUS_SUCCESS) {
     g_live_buffers[*buf_id] = type;
+    if (type == VAEncMiscParameterBufferType) ++g_rate_buffers_created;
     if (!coded) {
       ++g_param_buffers_created;
     }
@@ -311,6 +317,7 @@ VAStatus __wrap_vaCreateImage(VADisplay dpy,
 VAStatus __wrap_vaDeriveImage(VADisplay dpy,
                               VASurfaceID surface,
                               VAImage* image) {
+  if (g_force_staging) return VA_STATUS_ERROR_OPERATION_FAILED;
   VAStatus status = __real_vaDeriveImage(dpy, surface, image);
   if (status == VA_STATUS_SUCCESS) {
     g_live_images.insert(image->image_id);
@@ -320,6 +327,14 @@ VAStatus __wrap_vaDeriveImage(VADisplay dpy,
 
 VAStatus __wrap_vaDestroyImage(VADisplay dpy, VAImageID image) {
   return Untrack(g_live_images, image, __real_vaDestroyImage(dpy, image));
+}
+
+VAStatus __wrap_vaPutImage(VADisplay dpy, VASurfaceID surface, VAImageID image,
+                           int sx, int sy, unsigned sw, unsigned sh,
+                           int dx, int dy, unsigned dw, unsigned dh) {
+  VAStatus result = __real_vaPutImage(dpy, surface, image, sx, sy, sw, sh, dx, dy, dw, dh);
+  if (result == VA_STATUS_SUCCESS) ++g_staging_uploads;
+  return result;
 }
 
 VAStatus __wrap_vaBeginPicture(VADisplay dpy,
@@ -377,6 +392,7 @@ CHECK_WRAPPED_SIGNATURE(vaDestroySurfaces);
 CHECK_WRAPPED_SIGNATURE(vaCreateImage);
 CHECK_WRAPPED_SIGNATURE(vaDeriveImage);
 CHECK_WRAPPED_SIGNATURE(vaDestroyImage);
+CHECK_WRAPPED_SIGNATURE(vaPutImage);
 CHECK_WRAPPED_SIGNATURE(vaBeginPicture);
 CHECK_WRAPPED_SIGNATURE(vaEndPicture);
 CHECK_WRAPPED_SIGNATURE(vaTerminate);
@@ -497,8 +513,8 @@ bool EncodeFrame(VaapiH264EncoderWrapper& encoder,
   }
   ++frame_index;
   std::vector<uint8_t> output;
-  const bool result = encoder.Encode(VA_FOURCC_I420, y.data(), u.data(),
-                                     v.data(), force_idr, output);
+  const bool result = encoder.Encode(y.data(), kWidth, u.data(), kWidth / 2,
+                                     v.data(), kWidth / 2, force_idr, output);
   if (encode_result) {
     *encode_result = result;
   }
@@ -514,7 +530,12 @@ void EncodeAndCheck(VaapiH264EncoderWrapper& encoder,
   int encoded = 0;
   int first_leaking_frame = -1;
   for (int frame = 0; frame < frames; ++frame) {
+    // A large reduction between IDRs must reach the very next picture.
+    if (frame == 2) encoder.UpdateRates(kFrameRate, 400000);
+    const int before_rate = g_rate_buffers_created;
     encoded += EncodeFrame(encoder, /*force_idr=*/false);
+    if (frame == 2 && g_rate_buffers_created != before_rate + 1)
+      Fail("%s: mid-GOP bitrate update not submitted", when);
     if (first_leaking_frame < 0 && LiveParamBuffers() != 0) {
       first_leaking_frame = frame;
     }
@@ -656,6 +677,12 @@ int main() {
     VaapiH264EncoderWrapper encoder;
     if (!Initialize(encoder) || !EncodeFrame(encoder, /*force_idr=*/false)) {
       Fail("warm-up: Initialize() or Encode() failed");
+    } else {
+      const int before = g_staging_uploads;
+      g_force_staging = true;
+      Expect(EncodeFrame(encoder, false) && g_staging_uploads == before + 1,
+             "a non-derived frame is uploaded to the encoding surface");
+      g_force_staging = false;
     }
   }
   g_fd_baseline = CountOpenFds();

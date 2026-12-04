@@ -80,6 +80,8 @@ typedef struct {
   uint64_t current_frame_encoding;
   uint64_t current_frame_display;
   uint64_t current_idr_display;
+  int poc_msb_ref;
+  int poc_lsb_ref;
 
   uint8_t* encoded_buffer;
   VA264Config config;
@@ -101,13 +103,13 @@ class VaapiH264EncoderWrapper {
                   int ip_period,
                   int frame_rate,
                   VAProfile profile,
-                  int rc_mode);
+                  int rc_mode,
+                  int minimal_qp = 0);
 
   // Encode a frame and return the encoded data.
-  bool Encode(int fourcc,
-              const uint8_t* y,
-              const uint8_t* u,
-              const uint8_t* v,
+  bool Encode(const uint8_t* y, int sy,
+              const uint8_t* u, int su,
+              const uint8_t* v, int sv,
               bool forceIDR,
               std::vector<uint8_t>& output);
 
@@ -129,6 +131,9 @@ class VaapiH264EncoderWrapper {
   std::unique_ptr<VA264Context> context_;
   std::unique_ptr<VaapiDisplay> va_display_;
   bool initialized_ = false;
+  uint32_t applied_bitrate_ = 0;
+  int applied_framerate_ = 0;
+  bool allow_mid_gop_rate_ = true;
 };
 
 }  // namespace livekit_ffi

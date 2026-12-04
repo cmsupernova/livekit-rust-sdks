@@ -47,13 +47,13 @@ std::vector<SdpVideoFormat> SupportedNvDecoderCodecs(CUcontext context) {
         // uses this profile by default,
         // so it must be returned in this method.
         CreateH264Format(webrtc::H264Profile::kProfileConstrainedBaseline,
-                         webrtc::H264Level::kLevel5_1, "1"),
+                         webrtc::H264Level::kLevel5_2, "1"),
         CreateH264Format(webrtc::H264Profile::kProfileBaseline,
-                         webrtc::H264Level::kLevel5_1, "1"),
+                         webrtc::H264Level::kLevel5_2, "1"),
         CreateH264Format(webrtc::H264Profile::kProfileHigh,
-                         webrtc::H264Level::kLevel5_1, "1"),
+                         webrtc::H264Level::kLevel5_2, "1"),
         CreateH264Format(webrtc::H264Profile::kProfileMain,
-                         webrtc::H264Level::kLevel5_1, "1"),
+                         webrtc::H264Level::kLevel5_2, "1"),
         SdpVideoFormat("H265"),
         SdpVideoFormat("HEVC"),
     };

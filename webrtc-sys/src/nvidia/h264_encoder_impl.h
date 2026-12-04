@@ -92,6 +92,7 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
     int64_t submit_us = 0;
     // The frame's own timestamp, webrtc::TimeMicros() domain.
     int64_t frame_us = 0;
+    bool forced_idr = false;
   };
 
   int32_t ProcessEncodedFrame(std::vector<uint8_t>& packet,
@@ -149,6 +150,7 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
   std::deque<PendingFrame> pending_frames_;
   uint32_t output_delay_ = 0;
   uint32_t screen_profile_ = 2;
+  int64_t last_screen_idr_us_ = 0;
   CUcontext cu_context_;
   CUmemorytype cu_memory_type_;
   CUarray cu_scaled_array_;

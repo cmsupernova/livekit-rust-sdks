@@ -153,6 +153,13 @@ bool RateMoved(uint32_t from_bps, uint32_t to_bps) {
   return AbsDiff(from_bps, to_bps) >= std::max<uint32_t>(100000u, from_bps / 20u);
 }
 
+// Ignore 1-fps measurement wobble (e.g. 59 <-> 60 fps) from WebRTC's input
+// rate tracker while passing real ladder or capture steps (>= 2 fps and >= 5%).
+bool FramerateMoved(uint32_t from_fps, uint32_t to_fps) {
+  return AbsDiff(from_fps, to_fps) >=
+         std::max<uint32_t>(2u, (from_fps + 19u) / 20u);
+}
+
 // MFTEnum2 arrived in Windows 10 1703. It is looked up at run time: as a
 // load-time import it would stop the whole app from starting on older builds.
 using MftEnum2Fn = HRESULT(WINAPI*)(GUID,
@@ -928,6 +935,7 @@ int32_t MftH264EncoderImpl::InitEncode(const VideoCodec* inst,
                                         const VideoEncoder::Settings&) {
   rate_live_ = true;
   hrd_live_ = true;
+  delivered_output_ = false;
   return InitEncodeAny(inst);
 }
 
@@ -1156,6 +1164,21 @@ int32_t MftH264EncoderImpl::Release() {
   livekit::mft_note_pending(0);
   livekit::mft_timing().last_output_us.store(0, std::memory_order_relaxed);
   livekit::mft_timing().event_driven.store(false, std::memory_order_relaxed);
+  if (abandon_on_release_) {
+    // The GPU under this encoder hung or was removed (abandon_on_release_).
+    // Shutdown, the codec API's Release and our device's teardown all call
+    // into its driver, which can block or fault the encoder thread. Leak
+    // this one encoder's objects, and the MF start that keeps them valid,
+    // so the share carries on in software.
+    abandon_on_release_ = false;
+    static_cast<void>(transform_.Detach());
+    static_cast<void>(event_gen_.Detach());
+    codec_api_ = nullptr;
+    static_cast<void>(d3d_.release());
+    mf_started_ = false;
+    livekit::mft_diag_flag(1048576);
+    RTC_LOG(LS_WARNING) << "MFT left running on a hung or removed GPU";
+  }
   if (transform_) {
     // Async transforms own an event queue and worker resources. Releasing
     // COM references without Shutdown can leave them alive after fallback.
@@ -1208,12 +1231,17 @@ int32_t MftH264EncoderImpl::Release() {
 }
 
 int32_t MftH264EncoderImpl::RuntimeFailure(const char* operation, HRESULT hr) {
+  // A removed or reset device fails every call that follows, and the
+  // driver under it is the last thing to call into.
+  if (d3d_ && d3d_->device && d3d_->device->GetDeviceRemovedReason() != S_OK)
+    abandon_on_release_ = true;
   if (!runtime_failed_) {
     RTC_LOG(LS_ERROR) << "MFT " << operation << " failed: 0x" << std::hex
                       << hr << std::dec << "; requesting software fallback"
                       << " input_credits=" << input_credits_
                       << " output_credits=" << output_credits_
-                      << " pending_frames=" << pending_meta_.size();
+                      << " pending_frames=" << pending_meta_.size()
+                      << " abandon=" << abandon_on_release_;
     livekit::mft_diag_stage(14, static_cast<uint32_t>(hr));
   }
   runtime_failed_ = true;
@@ -1221,7 +1249,9 @@ int32_t MftH264EncoderImpl::RuntimeFailure(const char* operation, HRESULT hr) {
   // takes the D3D manager and then rejects or starves on texture samples).
   // Encode brings the classic encoder up instead of handing the share to
   // software; see RetryInMemory. Staff isolation arms keep failing closed.
-  if (d3d_ && livekit::screen_encoder_mode().load(std::memory_order_relaxed) == 0)
+  // Not for a hung or removed GPU: the classic encoder runs on it too.
+  if (d3d_ && !abandon_on_release_ &&
+      livekit::screen_encoder_mode().load(std::memory_order_relaxed) == 0)
     retry_in_memory_.store(true, std::memory_order_relaxed);
   // Stop the capturer sending textures now rather than after the adapter
   // swaps encoders.
@@ -1507,6 +1537,13 @@ int32_t MftH264EncoderImpl::UploadSample(
 int32_t MftH264EncoderImpl::FinishEncodeAttempt() {
   if (progress_.EndAttempt(GetTickCount64())) {
     const HRESULT hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    // An encoder that was delivering and then stops is a hung GPU (field
+    // report, AMD RX 5500 XT: 25 minutes of texture encoding, then no output,
+    // a 15 s whole-app freeze and a GPU reset). Reopening it in memory sent
+    // the encoder thread back into that driver, where it faulted on the
+    // reset. Go to software without touching the transform again.
+    if (delivered_output_)
+      abandon_on_release_ = true;
     const int32_t result = RuntimeFailure("sustained no-output stall", hr);
     livekit::mft_diag_stage(15, static_cast<uint32_t>(hr));
     return result;
@@ -2169,6 +2206,10 @@ int32_t MftH264EncoderImpl::ProcessEncodedOutput(
     codec_info.codecType = kVideoCodecH264;
     codec_info.codecSpecific.H264.packetization_mode =
         H264PacketizationMode::NonInterleaved;
+    codec_info.codecSpecific.H264.temporal_idx = kNoTemporalIdx;
+    codec_info.codecSpecific.H264.idr_frame =
+        encoded_image_._frameType == VideoFrameType::kVideoFrameKey;
+    codec_info.codecSpecific.H264.base_layer_sync = false;
 
     if (callback_) {
       auto result = callback_->OnEncodedImage(encoded_image_, &codec_info);
@@ -2178,6 +2219,7 @@ int32_t MftH264EncoderImpl::ProcessEncodedOutput(
       }
     }
     progress_.OutputDelivered(GetTickCount64());
+    delivered_output_ = true;
     RecheckRate();
     const auto output_now = livekit::mft_now_us();
     livekit::mft_note_output(output_now);
@@ -2265,7 +2307,7 @@ void MftH264EncoderImpl::SetRates(const RateControlParameters& parameters) {
           : target_bps_ - new_target_bps;
   const uint32_t bitrate_threshold =
       std::max<uint32_t>(100000u, target_bps_ / 20u);
-  const bool framerate_changed = new_framerate != max_framerate_;
+  const bool framerate_changed = FramerateMoved(max_framerate_, new_framerate);
 
   // CODECAPI rate changes can flush/re-prime some vendor MFTs. As on the
   // direct NVENC path, accumulate insignificant BWE noise rather than

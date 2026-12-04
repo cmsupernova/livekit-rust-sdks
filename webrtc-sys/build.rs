@@ -374,6 +374,8 @@ fn main() {
     builder.define("LIVEKIT_TEST", None);
     builder.warnings(false).compile("webrtcsys-cxx");
 
+    println!("cargo:rerun-if-changed=src/nvidia/nvenc_live_rates.h");
+    println!("cargo:rerun-if-changed=src/vaapi/vaapi_i420_upload.h");
     for entry in glob::glob("./src/**/*.cpp").unwrap() {
         println!("cargo:rerun-if-changed={}", entry.unwrap().display());
     }

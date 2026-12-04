@@ -816,6 +816,10 @@ impl Room {
         self.inner.rtc_engine.get_stats().await
     }
 
+    pub fn set_publisher_bitrate(&self, settings: BitrateSettings) -> EngineResult<()> {
+        self.inner.rtc_engine.set_publisher_bitrate(settings)
+    }
+
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<RoomEvent> {
         self.inner.dispatcher.register()
     }

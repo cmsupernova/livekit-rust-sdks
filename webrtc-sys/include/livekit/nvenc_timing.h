@@ -173,7 +173,8 @@ inline std::atomic<uint32_t>& nvenc_screen_profile() {
 // mode is peak-constrained VBR (Intel; 32 and 64 then speak of that mode, and
 // no buffer is set, so 16384 and 32768 stay clear), 262144 the MFT does not
 // act on a live bitrate and each new target reopens the encoder, 524288 it
-// does not act on a live buffer resize and keeps the size it holds.
+// does not act on a live buffer resize and keeps the size it holds, 1048576
+// the MFT was left running on a hung or removed GPU and software took over.
 //
 // D3D stages (texture input, see d3d_input_requested below), with what the
 // d3d hr field holds: 0 not requested or not a screen share; 1 no hardware

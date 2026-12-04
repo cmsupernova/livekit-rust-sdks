@@ -70,9 +70,16 @@ bool NvidiaH264DecoderImpl::Configure(const Settings& settings) {
   int maxHeight = 4096;
 
   // bUseDeviceFrame: allocate in memory or cuda device memory
-  decoder_ = std::make_unique<NvDecoder>(
-      cu_context_, false, cudaVideoCodec_H264, true, false, nullptr, nullptr,
-      false, maxWidth, maxHeight);
+  try {
+    decoder_ = std::make_unique<NvDecoder>(
+        cu_context_, false, cudaVideoCodec_H264, true, false, nullptr, nullptr,
+        false, maxWidth, maxHeight);
+  } catch (const NVDECException& e) {
+    RTC_LOG(LS_ERROR) << "Failed to create NvDecoder (H264): " << e.what();
+    decoder_.reset();
+    return false;
+  }
+  is_configured_decoder_ = false;
   return true;
 }
 
@@ -83,6 +90,13 @@ int32_t NvidiaH264DecoderImpl::RegisterDecodeCompleteCallback(
 }
 
 int32_t NvidiaH264DecoderImpl::Release() {
+  if (decoder_) {
+    if (cu_context_) {
+      cuCtxSetCurrent(cu_context_);
+    }
+    decoder_.reset();
+  }
+  is_configured_decoder_ = false;
   buffer_pool_.Release();
   return WEBRTC_VIDEO_CODEC_OK;
 }
@@ -90,19 +104,13 @@ int32_t NvidiaH264DecoderImpl::Release() {
 int32_t NvidiaH264DecoderImpl::Decode(const EncodedImage& input_image,
                                       bool missing_frames,
                                       int64_t render_time_ms) {
-  CUcontext current;
-  if (!ck(cuCtxGetCurrent(&current))) {
-    RTC_LOG(LS_ERROR) << "decode failed on cuCtxGetCurrent is failed";
+  if (!decoder_ || !cu_context_ || decoded_complete_callback_ == nullptr) {
+    RTC_LOG(LS_ERROR) << "decode failed: decoder or callback uninitialized";
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
-  if (current != cu_context_) {
-    RTC_LOG(LS_ERROR)
-        << "decode failed on not match current context and hold context";
-    return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-  }
-  if (decoded_complete_callback_ == nullptr) {
-    RTC_LOG(LS_ERROR) << "decode failed on not set m_decodedCompleteCallback";
-    return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+  if (!ck(cuCtxSetCurrent(cu_context_))) {
+    RTC_LOG(LS_ERROR) << "decode failed on cuCtxSetCurrent";
+    return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
   }
   if (!input_image.data() || !input_image.size()) {
     RTC_LOG(LS_ERROR) << "decode failed on input image is null";
@@ -113,30 +121,35 @@ int32_t NvidiaH264DecoderImpl::Decode(const EncodedImage& input_image,
   std::optional<int> qp = h264_bitstream_parser_.GetLastSliceQp();
   std::optional<SpsParser::SpsState> sps = h264_bitstream_parser_.sps();
 
-  if (is_configured_decoder_) {
-    if (!sps ||
-        sps.value().width != static_cast<uint32_t>(decoder_->GetWidth()) ||
+  if (is_configured_decoder_ && sps) {
+    if (sps.value().width != static_cast<uint32_t>(decoder_->GetDecodeWidth()) ||
         sps.value().height != static_cast<uint32_t>(decoder_->GetHeight())) {
       decoder_->setReconfigParams(nullptr, nullptr);
     }
   }
 
   int nFrameReturnd = 0;
-  do {
+  try {
     nFrameReturnd = decoder_->Decode(
         input_image.data(), static_cast<int>(input_image.size()),
         CUVID_PKT_TIMESTAMP, input_image.RtpTimestamp());
-  } while (nFrameReturnd == 0);
+  } catch (const NVDECException& e) {
+    RTC_LOG(LS_ERROR) << "NVDEC H264 decode failed: " << e.what();
+    return is_configured_decoder_ ? WEBRTC_VIDEO_CODEC_ERROR
+                                  : WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+  }
+
+  if (nFrameReturnd <= 0) {
+    return WEBRTC_VIDEO_CODEC_OK;
+  }
 
   is_configured_decoder_ = true;
 
-  // todo: support other output format
-  // Chromium's H264 Encoder is output on NV12, so currently only NV12 is
-  // supported.
   if (decoder_->GetOutputFormat() != cudaVideoSurfaceFormat_NV12) {
-    RTC_LOG(LS_ERROR) << "not supported this format: "
-                      << decoder_->GetOutputFormat();
-    return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
+    RTC_LOG(LS_WARNING) << "NVDEC output format unsupported for I420 path: "
+                        << decoder_->GetOutputFormat()
+                        << "; falling back to software decoder";
+    return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
   }
 
   // Pass on color space from input frame if explicitly specified.
@@ -146,12 +159,18 @@ int32_t NvidiaH264DecoderImpl::Decode(const EncodedImage& input_image,
           : ExtractH264ColorSpace(decoder_->GetVideoFormatInfo());
 
   for (int i = 0; i < nFrameReturnd; i++) {
-    int64_t timeStamp;
+    int64_t timeStamp = 0;
     uint8_t* pFrame = decoder_->GetFrame(&timeStamp);
+    if (!pFrame) {
+      continue;
+    }
 
     webrtc::scoped_refptr<webrtc::I420Buffer> i420_buffer =
         buffer_pool_.CreateI420Buffer(decoder_->GetWidth(),
                                       decoder_->GetHeight());
+    if (!i420_buffer) {
+      return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+    }
 
     int result;
     {

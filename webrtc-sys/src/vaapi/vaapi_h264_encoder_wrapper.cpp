@@ -1,4 +1,5 @@
 #include "vaapi_h264_encoder_wrapper.h"
+#include "vaapi_i420_upload.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -42,100 +43,65 @@ static const uint32_t MaxPicOrderCntLsb = (2 << 8);
 static const uint32_t Log2MaxFrameNum = 16;
 static const uint32_t Log2MaxPicOrderCntLsb = 8;
 static const uint32_t num_ref_frames = 2;
-static const int srcyuv_fourcc = VA_FOURCC_NV12;
 static const uint32_t frame_slices = 1;
 
 static const int rc_default_modes[] = {
-    VA_RC_VBR, VA_RC_CQP, VA_RC_VBR_CONSTRAINED,
-    VA_RC_CBR, VA_RC_VCM, VA_RC_NONE,
+    VA_RC_CBR, VA_RC_VBR, VA_RC_VBR_CONSTRAINED,
+    VA_RC_CQP, VA_RC_VCM, VA_RC_NONE,
 };
 
-VAImageFormat kImageFormatI420 = {
-    .fourcc = VA_FOURCC_I420,
-    .byte_order = VA_LSB_FIRST,
-    .bits_per_pixel = 12,
-};
+static uint8_t choose_h264_level_idc(int width_mbs, int height_mbs, int fps) {
+  const uint64_t mbs =
+      static_cast<uint64_t>(width_mbs > 0 ? width_mbs : 1) *
+      static_cast<uint64_t>(height_mbs > 0 ? height_mbs : 1);
+  const uint64_t mbps = mbs * static_cast<uint64_t>(fps > 0 ? fps : 30);
+  if (mbs <= 1620 && mbps <= 40500) return 30;    // Level 3.0
+  if (mbs <= 3600 && mbps <= 108000) return 31;   // Level 3.1 (720p30)
+  if (mbs <= 5120 && mbps <= 216000) return 32;   // Level 3.2 (720p60)
+  if (mbs <= 8192 && mbps <= 245760) return 41;   // Level 4.1 (1080p30)
+  if (mbs <= 8704 && mbps <= 522240) return 42;   // Level 4.2 (1080p60)
+  if (mbs <= 22080 && mbps <= 589824) return 50;  // Level 5.0
+  if (mbs <= 36864 && mbps <= 983040) return 51;  // Level 5.1 (1440p60 / 4K30)
+  return 52;                                      // Level 5.2 (4K60)
+}
 
-static int upload_surface_yuv(VADisplay va_dpy,
-                              VASurfaceID surface_id,
-                              int src_fourcc,
-                              int src_width,
-                              int src_height,
-                              uint8_t* src_Y,
-                              uint8_t* src_U,
-                              uint8_t* src_V) {
-  VAImage surface_image;
-  uint8_t *surface_p = NULL, *Y_start = NULL, *U_start = NULL;
-  int Y_pitch = 0, U_pitch = 0, row;
-  VAStatus va_status;
-
-  va_status = vaDeriveImage(va_dpy, surface_id, &surface_image);
-  if (va_status != VA_STATUS_SUCCESS) {
-    // If the driver does not support vaDeriveImage, create a new image.
-    va_status = vaCreateImage(va_dpy, &kImageFormatI420, src_width, src_height,
-                              &surface_image);
-    if (va_status != VA_STATUS_SUCCESS) {
-      RTC_LOG(LS_ERROR) << "vaCreateImage failed with status " << va_status;
-      return -1;
+static bool upload_i420(VADisplay display, VASurfaceID surface, int width,
+                        int height, const uint8_t* y, int sy,
+                        const uint8_t* u, int su, const uint8_t* v, int sv) {
+  VAImage image{};
+  const bool staging = vaDeriveImage(display, surface, &image) != VA_STATUS_SUCCESS;
+  if (staging) {
+    VAImageFormat requested{.fourcc = VA_FOURCC_I420, .byte_order = VA_LSB_FIRST, .bits_per_pixel = 12};
+    if (vaCreateImage(display, &requested, width, height, &image) != VA_STATUS_SUCCESS) {
+      requested.fourcc = VA_FOURCC_NV12;
+      if (vaCreateImage(display, &requested, width, height, &image) != VA_STATUS_SUCCESS)
+        return false;
     }
   }
 
-  vaMapBuffer(va_dpy, surface_image.buf, (void**)&surface_p);
-  assert(VA_STATUS_SUCCESS == va_status);
-
-  Y_start = surface_p;
-  Y_pitch = surface_image.pitches[0];
-  switch (surface_image.format.fourcc) {
-    case VA_FOURCC_NV12:
-      U_start = (unsigned char*)surface_p + surface_image.offsets[1];
-      U_pitch = surface_image.pitches[1];
-      break;
-    case VA_FOURCC_I420:
-      U_start = (unsigned char*)surface_p + surface_image.offsets[1];
-      U_pitch = surface_image.pitches[1];
-      break;
-    case VA_FOURCC_YV12:
-      U_start = (unsigned char*)surface_p + surface_image.offsets[2];
-      U_pitch = surface_image.pitches[2];
-      break;
-    case VA_FOURCC_YUY2:
-      U_start = surface_p + 1;
-      U_pitch = surface_image.pitches[0];
-      break;
-    default:
-      assert(0);
+  uint8_t* data = nullptr;
+  bool ok = false;
+  using livekit_ffi::UploadFormat;
+  UploadFormat format;
+  switch (image.format.fourcc) {
+    case VA_FOURCC_NV12: format = UploadFormat::NV12; break;
+    case VA_FOURCC_I420: format = UploadFormat::I420; break;
+    case VA_FOURCC_YV12: format = UploadFormat::YV12; break;
+    case VA_FOURCC_YUY2: format = UploadFormat::YUY2; break;
+    default: vaDestroyImage(display, image.image_id); return false;
   }
-
-  /* copy Y plane */
-  for (row = 0; row < src_height; row++) {
-    uint8_t* Y_row = Y_start + row * Y_pitch;
-    memcpy(Y_row, src_Y + row * src_width, src_width);
+  if (vaMapBuffer(display, image.buf, reinterpret_cast<void**>(&data)) == VA_STATUS_SUCCESS) {
+    ok = livekit_ffi::copy_i420_to_image(
+        {format, image.width, image.height, image.num_planes, image.data_size,
+         image.pitches, image.offsets}, data, width, height, y, sy, u, su, v, sv);
+    if (vaUnmapBuffer(display, image.buf) != VA_STATUS_SUCCESS) ok = false;
   }
-  for (row = 0; row < src_height / 2; row++) {
-    uint8_t* U_row = U_start + row * U_pitch;
-    uint8_t *u_ptr = NULL, *v_ptr = NULL;
-    int j;
-    if (src_fourcc == VA_FOURCC_NV12) {
-      memcpy(U_row, src_U + row * src_width, src_width);
-      break;
-    } else if (src_fourcc == VA_FOURCC_I420) {
-      u_ptr = src_U + row * (src_width / 2);
-      v_ptr = src_V + row * (src_width / 2);
-    } else if (src_fourcc == VA_FOURCC_YV12) {
-      v_ptr = src_U + row * (src_width / 2);
-      u_ptr = src_V + row * (src_width / 2);
-    }
-    if ((src_fourcc == VA_FOURCC_I420) || (src_fourcc == VA_FOURCC_YV12)) {
-      for (j = 0; j < src_width / 2; j++) {
-        U_row[2 * j] = u_ptr[j];
-        U_row[2 * j + 1] = v_ptr[j];
-      }
-    }
-  }
-  vaUnmapBuffer(va_dpy, surface_image.buf);
-  vaDestroyImage(va_dpy, surface_image.image_id);
-
-  return 0;
+  // A derived image aliases the surface; a separately allocated one does not.
+  if (ok && staging)
+    ok = vaPutImage(display, surface, image.image_id, 0, 0, width, height,
+                    0, 0, width, height) == VA_STATUS_SUCCESS;
+  vaDestroyImage(display, image.image_id);
+  return ok;
 }
 
 #define MIN(a, b) ((a) > (b) ? (b) : (a))
@@ -338,44 +304,45 @@ static void sps_rbsp(VA264Context* context, bitstream* bs) {
                 .frame_crop_bottom_offset); /* frame_crop_bottom_offset */
   }
 
-  // if ( frame_bit_rate < 0 ) { //TODO EW: the vui header isn't correct
-  if (1) {
-    bitstream_put_ui(bs, 0, 1); /* vui_parameters_present_flag */
-  } else {
-    bitstream_put_ui(bs, 1, 1); /* vui_parameters_present_flag */
-    bitstream_put_ui(bs, 0, 1); /* aspect_ratio_info_present_flag */
-    bitstream_put_ui(bs, 0, 1); /* overscan_info_present_flag */
-    bitstream_put_ui(bs, 0, 1); /* video_signal_type_present_flag */
-    bitstream_put_ui(bs, 0, 1); /* chroma_loc_info_present_flag */
-    bitstream_put_ui(bs, 1, 1); /* timing_info_present_flag */
-    {
-      bitstream_put_ui(bs, 15, 32);
-      bitstream_put_ui(bs, 900, 32);
-      bitstream_put_ui(bs, 1, 1);
-    }
-    bitstream_put_ui(bs, 1, 1); /* nal_hrd_parameters_present_flag */
-    {
-      // hrd_parameters
-      bitstream_put_ue(bs, 0);    /* cpb_cnt_minus1 */
-      bitstream_put_ui(bs, 4, 4); /* bit_rate_scale */
-      bitstream_put_ui(bs, 6, 4); /* cpb_size_scale */
-
-      bitstream_put_ue(
-          bs, context->config.bitrate - 1); /* bit_rate_value_minus1[0] */
-      bitstream_put_ue(
-          bs, context->config.bitrate * 8 - 1); /* cpb_size_value_minus1[0] */
-      bitstream_put_ui(bs, 1, 1);               /* cbr_flag[0] */
-
-      bitstream_put_ui(bs, 23, 5); /* initial_cpb_removal_delay_length_minus1 */
-      bitstream_put_ui(bs, 23, 5); /* cpb_removal_delay_length_minus1 */
-      bitstream_put_ui(bs, 23, 5); /* dpb_output_delay_length_minus1 */
-      bitstream_put_ui(bs, 23, 5); /* time_offset_length  */
-    }
-    bitstream_put_ui(bs, 0, 1); /* vcl_hrd_parameters_present_flag */
-    bitstream_put_ui(bs, 0, 1); /* low_delay_hrd_flag */
-
-    bitstream_put_ui(bs, 0, 1); /* pic_struct_present_flag */
-    bitstream_put_ui(bs, 0, 1); /* bitstream_restriction_flag */
+  // Emit Annex E VUI with colour matrix and zero-reorder bitstream restriction
+  // so hardware decoders (VideoToolbox, NVDEC, DXVA, MediaCodec) output frames
+  // immediately instead of holding a multi-frame DPB reorder queue, and render
+  // HD streams with BT.709 rather than defaulting to BT.601.
+  bitstream_put_ui(bs, 1, 1); /* vui_parameters_present_flag */
+  bitstream_put_ui(bs, 0, 1); /* aspect_ratio_info_present_flag */
+  bitstream_put_ui(bs, 0, 1); /* overscan_info_present_flag */
+  bitstream_put_ui(bs, 1, 1); /* video_signal_type_present_flag */
+  {
+    const bool hd = context->config.frame_height >= 720 ||
+                    context->config.frame_width >= 1024;
+    const uint32_t matrix = hd ? 1u : 6u; /* 1 = BT.709, 6 = SMPTE 170M (601) */
+    bitstream_put_ui(bs, 5, 3);      /* video_format = Unspecified */
+    bitstream_put_ui(bs, 0, 1);      /* video_full_range_flag = limited */
+    bitstream_put_ui(bs, 1, 1);      /* colour_description_present_flag */
+    bitstream_put_ui(bs, matrix, 8); /* colour_primaries */
+    bitstream_put_ui(bs, matrix, 8); /* transfer_characteristics */
+    bitstream_put_ui(bs, matrix, 8); /* matrix_coefficients */
+  }
+  bitstream_put_ui(bs, 0, 1); /* chroma_loc_info_present_flag */
+  bitstream_put_ui(bs, 1, 1); /* timing_info_present_flag */
+  {
+    bitstream_put_ui(bs, context->seq_param.num_units_in_tick, 32);
+    bitstream_put_ui(bs, context->seq_param.time_scale, 32);
+    bitstream_put_ui(bs, 0, 1); /* fixed_frame_rate_flag = 0 (variable WebRTC) */
+  }
+  bitstream_put_ui(bs, 0, 1); /* nal_hrd_parameters_present_flag */
+  bitstream_put_ui(bs, 0, 1); /* vcl_hrd_parameters_present_flag */
+  bitstream_put_ui(bs, 0, 1); /* pic_struct_present_flag */
+  bitstream_put_ui(bs, 1, 1); /* bitstream_restriction_flag */
+  {
+    bitstream_put_ui(bs, 1, 1); /* motion_vectors_over_pic_boundaries_flag */
+    bitstream_put_ue(bs, 0);    /* max_bytes_per_pic_denom */
+    bitstream_put_ue(bs, 0);    /* max_bits_per_mb_denom */
+    bitstream_put_ue(bs, 15);   /* log2_max_mv_length_horizontal */
+    bitstream_put_ue(bs, 15);   /* log2_max_mv_length_vertical */
+    bitstream_put_ue(bs, 0);    /* max_num_reorder_frames = 0 (no B-frames) */
+    bitstream_put_ue(
+        bs, context->seq_param.max_num_ref_frames); /* max_dec_frame_buffering */
   }
 
   rbsp_trailing_bits(bs); /* rbsp_trailing_bits */
@@ -420,15 +387,17 @@ static void pps_rbsp(VA264Context* context, bitstream* bs) {
   bitstream_put_ui(bs, 0, 1); /* constrained_intra_pred_flag */
   bitstream_put_ui(bs, 0, 1); /* redundant_pic_cnt_present_flag */
 
-  /* more_rbsp_data */
-  bitstream_put_ui(bs,
-                   context->pic_param.pic_fields.bits.transform_8x8_mode_flag,
-                   1);        /*transform_8x8_mode_flag */
-  bitstream_put_ui(bs, 0, 1); /* pic_scaling_matrix_present_flag */
-  bitstream_put_se(
-      bs, context->pic_param
-              .second_chroma_qp_index_offset); /*second_chroma_qp_index_offset
-                                                */
+  /* High profile extension syntax (ITU-T H.264 7.3.2.2): strictly forbidden in
+   * Baseline / Constrained Baseline / Main profiles. */
+  if (context->config.h264_profile == VAProfileH264High) {
+    bitstream_put_ui(bs,
+                     context->pic_param.pic_fields.bits.transform_8x8_mode_flag,
+                     1);        /* transform_8x8_mode_flag */
+    bitstream_put_ui(bs, 0, 1); /* pic_scaling_matrix_present_flag */
+    bitstream_put_se(
+        bs, context->pic_param
+                .second_chroma_qp_index_offset); /* second_chroma_qp_index_offset */
+  }
 
   rbsp_trailing_bits(bs);
 }
@@ -774,6 +743,7 @@ static int init_va(VA264Context* context, VADisplay va_dpy) {
       case VAProfileH264ConstrainedBaseline:
         RTC_LOG(LS_INFO) << "Use profile VAProfileH264ConstrainedBaseline";
         context->constraint_set_flag |= (1 << 0 | 1 << 1); /* Annex A.2.2 */
+        context->config.h264_entropy_mode = ENTROPY_MODE_CAVLC;
         context->config.ip_period = 1;
         break;
 
@@ -791,6 +761,7 @@ static int init_va(VA264Context* context, VADisplay va_dpy) {
         context->config.h264_profile = VAProfileH264ConstrainedBaseline;
         context->constraint_set_flag |=
             (1 << 0 | 1 << 1); /* Annex A.2.1 & A.2.2 */
+        context->config.h264_entropy_mode = ENTROPY_MODE_CAVLC;
         context->config.ip_period = 1;
         break;
     }
@@ -1255,16 +1226,20 @@ static void release_frame_param_bufs(VA264Context* context) {
   context->num_frame_param_bufs = 0;
 }
 
-static int render_sequence(VA264Context* context) {
-  VABufferID seq_param_buf, rc_param_buf, misc_param_tmpbuf, render_id[2];
-  VAStatus va_status;
-  VAEncMiscParameterBuffer *misc_param, *misc_param_tmp;
-  VAEncMiscParameterRateControl* misc_rate_ctrl;
+static int render_rate_control(VA264Context* context,
+                               bool submit_framerate,
+                               VABufferID sequence = VA_INVALID_ID);
 
-  context->seq_param.level_idc = 41 /*SH_LEVEL_3*/;
-  context->seq_param.picture_width_in_mbs = context->frame_width_mbaligned / 16;
-  context->seq_param.picture_height_in_mbs =
-      context->frame_height_mbaligned / 16;
+static int render_sequence(VA264Context* context) {
+  VABufferID seq_param_buf;
+  VAStatus va_status;
+
+  const int mbs_w = context->frame_width_mbaligned / 16;
+  const int mbs_h = context->frame_height_mbaligned / 16;
+  const int fps = context->config.frame_rate > 0 ? context->config.frame_rate : 30;
+  context->seq_param.level_idc = choose_h264_level_idc(mbs_w, mbs_h, fps);
+  context->seq_param.picture_width_in_mbs = mbs_w;
+  context->seq_param.picture_height_in_mbs = mbs_h;
   context->seq_param.bits_per_second = context->config.bitrate;
 
   context->seq_param.intra_period = context->config.intra_period;
@@ -1273,9 +1248,13 @@ static int render_sequence(VA264Context* context) {
 
   context->seq_param.max_num_ref_frames = num_ref_frames;
   context->seq_param.seq_fields.bits.frame_mbs_only_flag = 1;
-  context->seq_param.time_scale = 900;
-  context->seq_param.num_units_in_tick =
-      15; /* Tc = num_units_in_tick / time_sacle */
+  context->seq_param.num_units_in_tick = 1;
+  context->seq_param.time_scale = static_cast<uint32_t>(fps) * 2u;
+  context->seq_param.vui_parameters_present_flag = 1;
+  context->seq_param.vui_fields.bits.timing_info_present_flag = 1;
+  context->seq_param.vui_fields.bits.bitstream_restriction_flag = 1;
+  context->seq_param.vui_fields.bits.log2_max_mv_length_horizontal = 15;
+  context->seq_param.vui_fields.bits.log2_max_mv_length_vertical = 15;
   context->seq_param.seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4 =
       Log2MaxPicOrderCntLsb - 4;
   context->seq_param.seq_fields.bits.log2_max_frame_num_minus4 =
@@ -1304,8 +1283,14 @@ static int render_sequence(VA264Context* context) {
     return -1;
   }
   track_frame_param_buf(context, seq_param_buf);
+  return render_rate_control(context, /*submit_framerate=*/true, seq_param_buf);
+}
 
-  va_status = vaCreateBuffer(
+static int render_rate_control(VA264Context* context,
+                               bool submit_framerate,
+                               VABufferID sequence) {
+  VABufferID rc_param_buf;
+  VAStatus va_status = vaCreateBuffer(
       context->va_dpy, context->context_id, VAEncMiscParameterBufferType,
       sizeof(VAEncMiscParameterBuffer) + sizeof(VAEncMiscParameterRateControl),
       1, NULL, &rc_param_buf);
@@ -1315,23 +1300,55 @@ static int render_sequence(VA264Context* context) {
   }
   track_frame_param_buf(context, rc_param_buf);
 
-  vaMapBuffer(context->va_dpy, rc_param_buf, (void**)&misc_param);
+  VAEncMiscParameterBuffer* misc_param = nullptr;
+  if (vaMapBuffer(context->va_dpy, rc_param_buf, (void**)&misc_param) != VA_STATUS_SUCCESS)
+    return -1;
   misc_param->type = VAEncMiscParameterTypeRateControl;
-  misc_rate_ctrl = (VAEncMiscParameterRateControl*)misc_param->data;
+  auto* misc_rate_ctrl = (VAEncMiscParameterRateControl*)misc_param->data;
   memset(misc_rate_ctrl, 0, sizeof(*misc_rate_ctrl));
   misc_rate_ctrl->bits_per_second = context->config.bitrate;
-  misc_rate_ctrl->target_percentage = 66;
-  misc_rate_ctrl->window_size = 1000;
+  // In VBR fallback mode bits_per_second is max_bps and target_percentage
+  // scales target_bps; 66% starved streams to two-thirds of their allocation.
+  misc_rate_ctrl->target_percentage = 95;
+  misc_rate_ctrl->window_size = 500;
   misc_rate_ctrl->initial_qp = context->config.initial_qp;
   misc_rate_ctrl->min_qp = context->config.minimal_qp;
   misc_rate_ctrl->basic_unit_size = 0;
-  vaUnmapBuffer(context->va_dpy, rc_param_buf);
+  if (vaUnmapBuffer(context->va_dpy, rc_param_buf) != VA_STATUS_SUCCESS)
+    return -1;
 
-  render_id[0] = seq_param_buf;
-  render_id[1] = rc_param_buf;
+  VABufferID fr_param_buf = VA_INVALID_ID;
+  if (submit_framerate) {
+    va_status = vaCreateBuffer(
+        context->va_dpy, context->context_id, VAEncMiscParameterBufferType,
+        sizeof(VAEncMiscParameterBuffer) + sizeof(VAEncMiscParameterFrameRate),
+        1, NULL, &fr_param_buf);
+    if (va_status != VA_STATUS_SUCCESS) {
+      RTC_LOG(LS_ERROR) << "vaCreateBuffer framerate failed va_status = "
+                        << va_status;
+      return -1;
+    }
+    track_frame_param_buf(context, fr_param_buf);
 
-  va_status =
-      vaRenderPicture(context->va_dpy, context->context_id, &render_id[0], 2);
+    VAEncMiscParameterBuffer* fr_misc = nullptr;
+    if (vaMapBuffer(context->va_dpy, fr_param_buf, (void**)&fr_misc) !=
+        VA_STATUS_SUCCESS)
+      return -1;
+    fr_misc->type = VAEncMiscParameterTypeFrameRate;
+    auto* misc_fr = (VAEncMiscParameterFrameRate*)fr_misc->data;
+    memset(misc_fr, 0, sizeof(*misc_fr));
+    misc_fr->framerate = static_cast<uint32_t>(
+        context->config.frame_rate > 0 ? context->config.frame_rate : 30);
+    if (vaUnmapBuffer(context->va_dpy, fr_param_buf) != VA_STATUS_SUCCESS)
+      return -1;
+  }
+
+  VABufferID ids[3];
+  int num_ids = 0;
+  if (sequence != VA_INVALID_ID) ids[num_ids++] = sequence;
+  ids[num_ids++] = rc_param_buf;
+  if (fr_param_buf != VA_INVALID_ID) ids[num_ids++] = fr_param_buf;
+  va_status = vaRenderPicture(context->va_dpy, context->context_id, ids, num_ids);
 
   if (va_status != VA_STATUS_SUCCESS) {
     RTC_LOG(LS_ERROR) << "vaRenderPicture failed va_status = " << va_status;
@@ -1355,15 +1372,14 @@ static std::string frametype_to_string(int ftype) {
 }
 
 static int calc_poc(VA264Context* context, int pic_order_cnt_lsb) {
-  static int PicOrderCntMsb_ref = 0, pic_order_cnt_lsb_ref = 0;
   int prevPicOrderCntMsb, prevPicOrderCntLsb;
   int PicOrderCntMsb, TopFieldOrderCnt;
 
   if (context->current_frame_type == FRAME_IDR)
     prevPicOrderCntMsb = prevPicOrderCntLsb = 0;
   else {
-    prevPicOrderCntMsb = PicOrderCntMsb_ref;
-    prevPicOrderCntLsb = pic_order_cnt_lsb_ref;
+    prevPicOrderCntMsb = context->poc_msb_ref;
+    prevPicOrderCntLsb = context->poc_lsb_ref;
   }
 
   if ((pic_order_cnt_lsb < prevPicOrderCntLsb) &&
@@ -1380,8 +1396,8 @@ static int calc_poc(VA264Context* context, int pic_order_cnt_lsb) {
   TopFieldOrderCnt = PicOrderCntMsb + pic_order_cnt_lsb;
 
   if (context->current_frame_type != FRAME_B) {
-    PicOrderCntMsb_ref = PicOrderCntMsb;
-    pic_order_cnt_lsb_ref = pic_order_cnt_lsb;
+    context->poc_msb_ref = PicOrderCntMsb;
+    context->poc_lsb_ref = pic_order_cnt_lsb;
   }
 
   return TopFieldOrderCnt;
@@ -1464,6 +1480,7 @@ static int render_packedsequence(VA264Context* context) {
                              &packedheader_param_buffer, &packedseq_para_bufid);
 
   if (va_status != VA_STATUS_SUCCESS) {
+    free(packedseq_buffer);
     RTC_LOG(LS_ERROR) << "vaCreateBuffer failed va_status = " << va_status;
     return -1;
   }
@@ -1472,6 +1489,7 @@ static int render_packedsequence(VA264Context* context) {
   va_status = vaCreateBuffer(
       context->va_dpy, context->context_id, VAEncPackedHeaderDataBufferType,
       (length_in_bits + 7) / 8, 1, packedseq_buffer, &packedseq_data_bufid);
+  free(packedseq_buffer);
 
   if (va_status != VA_STATUS_SUCCESS) {
     RTC_LOG(LS_ERROR) << "vaCreateBuffer failed va_status = " << va_status;
@@ -1488,8 +1506,6 @@ static int render_packedsequence(VA264Context* context) {
     RTC_LOG(LS_ERROR) << "vaRenderPicture failed va_status = " << va_status;
     return -1;
   }
-
-  free(packedseq_buffer);
 
   return 0;
 }
@@ -1512,6 +1528,7 @@ static int render_packedpicture(VA264Context* context) {
                              &packedheader_param_buffer, &packedpic_para_bufid);
 
   if (va_status != VA_STATUS_SUCCESS) {
+    free(packedpic_buffer);
     RTC_LOG(LS_ERROR) << "vaCreateBuffer failed va_status = " << va_status;
     return -1;
   }
@@ -1520,6 +1537,7 @@ static int render_packedpicture(VA264Context* context) {
   va_status = vaCreateBuffer(
       context->va_dpy, context->context_id, VAEncPackedHeaderDataBufferType,
       (length_in_bits + 7) / 8, 1, packedpic_buffer, &packedpic_data_bufid);
+  free(packedpic_buffer);
 
   if (va_status != VA_STATUS_SUCCESS) {
     RTC_LOG(LS_ERROR) << "vaCreateBuffer failed va_status = " << va_status;
@@ -1535,12 +1553,11 @@ static int render_packedpicture(VA264Context* context) {
     RTC_LOG(LS_ERROR) << "vaRenderPicture failed va_status = " << va_status;
     return -1;
   }
-  free(packedpic_buffer);
 
   return 0;
 }
 
-static void render_packedslice(VA264Context* context) {
+static int render_packedslice(VA264Context* context) {
   VAEncPackedHeaderParameterBuffer packedheader_param_buffer;
   VABufferID packedslice_para_bufid, packedslice_data_bufid, render_id[2];
   uint32_t length_in_bits;
@@ -1558,18 +1575,20 @@ static void render_packedslice(VA264Context* context) {
       1, &packedheader_param_buffer, &packedslice_para_bufid);
 
   if (va_status != VA_STATUS_SUCCESS) {
+    free(packedslice_buffer);
     RTC_LOG(LS_ERROR) << "vaCreateBuffer failed va_status = " << va_status;
-    return;
+    return -1;
   }
   track_frame_param_buf(context, packedslice_para_bufid);
 
   va_status = vaCreateBuffer(
       context->va_dpy, context->context_id, VAEncPackedHeaderDataBufferType,
       (length_in_bits + 7) / 8, 1, packedslice_buffer, &packedslice_data_bufid);
+  free(packedslice_buffer);
 
   if (va_status != VA_STATUS_SUCCESS) {
     RTC_LOG(LS_ERROR) << "vaCreateBuffer failed va_status = " << va_status;
-    return;
+    return -1;
   }
   track_frame_param_buf(context, packedslice_data_bufid);
   render_id[0] = packedslice_para_bufid;
@@ -1579,9 +1598,9 @@ static void render_packedslice(VA264Context* context) {
 
   if (va_status != VA_STATUS_SUCCESS) {
     RTC_LOG(LS_ERROR) << "vaRenderPicture failed va_status = " << va_status;
-    return;
+    return -1;
   }
-  free(packedslice_buffer);
+  return 0;
 }
 
 static int render_slice(VA264Context* context) {
@@ -1641,9 +1660,10 @@ static int render_slice(VA264Context* context) {
       MaxPicOrderCntLsb;
 
   if (context->h264_packedheader &&
-      context->config_attrib[context->enc_packed_header_idx].value &
-          VA_ENC_PACKED_HEADER_SLICE)
-    render_packedslice(context);
+      (context->config_attrib[context->enc_packed_header_idx].value &
+       VA_ENC_PACKED_HEADER_SLICE) &&
+      render_packedslice(context) != 0)
+    return -1;
 
   va_status = vaCreateBuffer(
       context->va_dpy, context->context_id, VAEncSliceParameterBufferType,
@@ -1737,17 +1757,25 @@ bool VaapiH264EncoderWrapper::Initialize(int width,
                                          int ip_period,
                                          int frame_rate,
                                          VAProfile profile,
-                                         int rc_mode) {
+                                         int rc_mode,
+                                         int minimal_qp) {
   // Release any previous or partially initialized encoder before reinitializing.
   Destroy();
+  allow_mid_gop_rate_ = true;
+  applied_bitrate_ = 0;
+  applied_framerate_ = 0;
 
-  context_->config.h264_entropy_mode = 1;  // cabac
+  // CABAC is strictly illegal in Baseline / Constrained Baseline (ITU-T H.264
+  // Annex A.2.1); only enable it for Main / High profiles.
+  context_->config.h264_entropy_mode =
+      (profile == VAProfileH264ConstrainedBaseline) ? ENTROPY_MODE_CAVLC
+                                                    : ENTROPY_MODE_CABAC;
   context_->config.frame_width = width;
   context_->config.frame_height = height;
   context_->config.frame_rate = frame_rate;
   context_->config.bitrate = bitrate;
   context_->config.initial_qp = 26;
-  context_->config.minimal_qp = 0;
+  context_->config.minimal_qp = minimal_qp;
   context_->config.intra_period = intra_period;
   context_->config.intra_idr_period = idr_period;
   context_->config.ip_period = ip_period;
@@ -1823,10 +1851,9 @@ bool VaapiH264EncoderWrapper::Initialize(int width,
   return true;
 }
 
-bool VaapiH264EncoderWrapper::Encode(int fourcc,
-                                     const uint8_t* y,
-                                     const uint8_t* u,
-                                     const uint8_t* v,
+bool VaapiH264EncoderWrapper::Encode(const uint8_t* y, int sy,
+                                     const uint8_t* u, int su,
+                                     const uint8_t* v, int sv,
                                      bool forceIDR,
                                      std::vector<uint8_t>& encoded) {
   if (forceIDR) {
@@ -1838,11 +1865,8 @@ bool VaapiH264EncoderWrapper::Encode(int fourcc,
   uint8_t* output = context_->encoded_buffer;
   VASurfaceID surface =
       context_->src_surface[context_->current_frame_encoding % SURFACE_NUM];
-  int retv = upload_surface_yuv(
-      context_->va_dpy, surface, fourcc, context_->config.frame_width,
-      context_->config.frame_height, (uint8_t*)y, (uint8_t*)u, (uint8_t*)v);
-
-  if (retv != 0) {
+  if (!upload_i420(context_->va_dpy, surface, context_->config.frame_width,
+                   context_->config.frame_height, y, sy, u, su, v, sv)) {
     RTC_LOG(LS_ERROR) << "Failed to upload surface";
     return false;
   }
@@ -1867,18 +1891,31 @@ bool VaapiH264EncoderWrapper::Encode(int fourcc,
     return false;
   }
 
-  // render sequence and picture parameters
-  if (context_->current_frame_type == FRAME_IDR) {
-    render_sequence(context_.get());
-    render_picture(context_.get());
-    if (context_->h264_packedheader) {
-      render_packedsequence(context_.get());
-      render_packedpicture(context_.get());
+  const bool idr = context_->current_frame_type == FRAME_IDR;
+  // Coalesce small estimator movements against the rate actually submitted.
+  // Do not wait for an IDR or generate one just to change the bitrate.
+  const uint32_t wanted = context_->config.bitrate;
+  const int wanted_fps =
+      context_->config.frame_rate > 0 ? context_->config.frame_rate : 30;
+  const uint32_t delta = wanted > applied_bitrate_ ? wanted - applied_bitrate_ : applied_bitrate_ - wanted;
+  const bool fps_changed = wanted_fps != applied_framerate_;
+  const bool mid_gop = !idr && allow_mid_gop_rate_ &&
+                       (uint64_t(delta) * 20 >= applied_bitrate_ || fps_changed);
+  bool rate_submitted = idr;
+  bool ok = !idr || render_sequence(context_.get()) == 0;
+  if (mid_gop) {
+    rate_submitted = render_rate_control(context_.get(), fps_changed) == 0;
+    if (!rate_submitted) {
+      // Some drivers only accept this with the sequence parameters. Preserve
+      // the working video path and apply the latest target on the next IDR.
+      allow_mid_gop_rate_ = false;
+      RTC_LOG(LS_WARNING) << "VAAPI rejected mid-GOP rate control; using IDR updates";
     }
-  } else {
-    render_picture(context_.get());
   }
-  render_slice(context_.get());
+  ok = ok && render_picture(context_.get()) == 0;
+  if (ok && idr && context_->h264_packedheader)
+    ok = render_packedsequence(context_.get()) == 0 && render_packedpicture(context_.get()) == 0;
+  if (ok) ok = render_slice(context_.get()) == 0;
 
   va_status = vaEndPicture(context_->va_dpy, context_->context_id);
 
@@ -1886,9 +1923,15 @@ bool VaapiH264EncoderWrapper::Encode(int fourcc,
   // no longer needed either way.
   release_frame_param_bufs(context_.get());
 
+  if (!ok) return false;
   if (va_status != VA_STATUS_SUCCESS) {
+    if (mid_gop) allow_mid_gop_rate_ = false;
     RTC_LOG(LS_ERROR) << "vaEndPicture failed va_status = " << va_status;
     return false;
+  }
+  if (rate_submitted) {
+    applied_bitrate_ = wanted;
+    applied_framerate_ = wanted_fps;
   }
   va_status = vaSyncSurface(
       context_->va_dpy,

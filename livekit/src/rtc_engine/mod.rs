@@ -377,6 +377,15 @@ impl RtcEngine {
         session.get_stats().await
     }
 
+    pub fn set_publisher_bitrate(
+        &self,
+        settings: libwebrtc::peer_connection::BitrateSettings,
+    ) -> EngineResult<()> {
+        let session = self.inner.running_handle.read().session.clone();
+        session.publisher().peer_connection().set_bitrate(settings)?;
+        Ok(())
+    }
+
     pub fn session(&self) -> Arc<RtcSession> {
         self.inner.running_handle.read().session.clone()
     }

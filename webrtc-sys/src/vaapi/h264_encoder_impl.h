@@ -76,6 +76,7 @@ class VAAPIH264EncoderWrapper : public VideoEncoder {
   const SdpVideoFormat format_;
   H264Profile profile_ = H264Profile::kProfileConstrainedBaseline;
   H264Level level_ = H264Level::kLevel1_b;
+  int64_t last_screen_idr_us_ = 0;
 };
 
 }  // namespace webrtc

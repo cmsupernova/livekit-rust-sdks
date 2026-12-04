@@ -1,6 +1,7 @@
 #include "h264_encoder_impl.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <string>
 
@@ -9,6 +10,7 @@
 #include "api/video/video_codec_constants.h"
 #include "api/video_codecs/scalability_mode.h"
 #include "common_video/libyuv/include/webrtc_libyuv.h"
+#include "common_video/h264/h264_common.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "modules/video_coding/svc/create_scalability_structure.h"
@@ -20,8 +22,6 @@
 #include "system_wrappers/include/metrics.h"
 #include "third_party/libyuv/include/libyuv/convert.h"
 #include "third_party/libyuv/include/libyuv/scale.h"
-
-#define VA_FOURCC_I420 0x30323449  // I420
 
 namespace webrtc {
 
@@ -139,13 +139,18 @@ int32_t VAAPIH264EncoderWrapper::InitEncode(
   configuration_.max_frame_rate = codec_.maxFramerate;
   configuration_.target_bps = codec_.startBitrate * 1000;
   configuration_.max_bps = codec_.maxBitrate * 1000;
+  last_screen_idr_us_ = 0;
 
   if (!encoder_->IsInitialized()) {
-    // Initialize encoder.
-    int keyFrameInterval = 60;
+    const bool screenshare = codec_.mode == VideoCodecMode::kScreensharing;
+    // Match NVENC/MFT: 2-second loss-recovery bound and QP 18 floor on screen
+    // shares so static screens do not spend the entire CBR budget at QP 0-5.
+    int keyFrameInterval = screenshare ? 60 : 150;
     if (codec_.maxFramerate > 0) {
-      keyFrameInterval = codec_.maxFramerate * 5;
+      keyFrameInterval =
+          static_cast<int>(codec_.maxFramerate) * (screenshare ? 2 : 5);
     }
+    const int minimal_qp = screenshare ? 18 : 0;
     auto va_profile = GetVAProfile();
     if (va_profile == VAProfileNone) {
       RTC_LOG(LS_ERROR) << "Unsupported H264 profile: "
@@ -156,7 +161,7 @@ int32_t VAAPIH264EncoderWrapper::InitEncode(
     if (!encoder_->Initialize(codec_.width, codec_.height,
                               codec_.startBitrate * 1000, keyFrameInterval,
                               keyFrameInterval, 1, codec_.maxFramerate,
-                              va_profile, VA_RC_CBR)) {
+                              va_profile, VA_RC_CBR, minimal_qp)) {
       RTC_LOG(LS_ERROR) << "Failed to initialize VAAPI H264 encoder";
       ReportError();
       return WEBRTC_VIDEO_CODEC_ERROR;
@@ -199,6 +204,19 @@ int32_t VAAPIH264EncoderWrapper::Encode(
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
 
+  const bool has_frame_type = frame_types != nullptr && !frame_types->empty();
+  if (has_frame_type && (*frame_types)[0] == VideoFrameType::kVideoFrameKey) {
+    configuration_.key_frame_request = true;
+  }
+
+  if (!configuration_.sending) {
+    return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+  }
+
+  if (has_frame_type && (*frame_types)[0] == VideoFrameType::kEmptyFrame) {
+    return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+  }
+
   webrtc::scoped_refptr<I420BufferInterface> frame_buffer =
       input_frame.video_frame_buffer()->ToI420();
   if (!frame_buffer) {
@@ -211,44 +229,32 @@ int32_t VAAPIH264EncoderWrapper::Encode(
   RTC_CHECK(frame_buffer->type() == VideoFrameBuffer::Type::kI420 ||
             frame_buffer->type() == VideoFrameBuffer::Type::kI420A);
 
-  bool is_keyframe_needed = false;
-  if (configuration_.key_frame_request && configuration_.sending) {
-    is_keyframe_needed = true;
-  }
-
-  bool send_key_frame =
-      is_keyframe_needed ||
-      (frame_types && (*frame_types)[0] == VideoFrameType::kVideoFrameKey);
-  if (send_key_frame) {
-    is_keyframe_needed = true;
-    configuration_.key_frame_request = false;
-  }
-
   RTC_DCHECK_EQ(configuration_.width, frame_buffer->width());
   RTC_DCHECK_EQ(configuration_.height, frame_buffer->height());
 
-  if (!configuration_.sending) {
-    return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
-  }
-
-  if (frame_types != nullptr) {
-    // Skip frame?
-    if ((*frame_types)[0] == VideoFrameType::kEmptyFrame) {
-      return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
-    }
+  const bool screenshare = codec_.mode == VideoCodecMode::kScreensharing;
+  const int64_t now_us = webrtc::TimeMicros();
+  const bool screen_idr_due =
+      screenshare &&
+      (last_screen_idr_us_ == 0 || now_us - last_screen_idr_us_ >= 2000000);
+  const bool send_key_frame = configuration_.key_frame_request || screen_idr_due;
+  if (send_key_frame) {
+    configuration_.key_frame_request = false;
   }
 
   std::vector<uint8_t> output;
-  encoder_->Encode(VA_FOURCC_I420, frame_buffer->DataY(), frame_buffer->DataU(),
-                   frame_buffer->DataV(), send_key_frame, output);
-
-  if (output.empty()) {
+  if (!encoder_->Encode(frame_buffer->DataY(), frame_buffer->StrideY(),
+                        frame_buffer->DataU(), frame_buffer->StrideU(),
+                        frame_buffer->DataV(), frame_buffer->StrideV(),
+                        send_key_frame, output) || output.empty()) {
     RTC_LOG(LS_ERROR) << "Failed to encode frame.";
+    configuration_.key_frame_request = true;
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
   encoded_image_.SetEncodedData(
       EncodedImageBuffer::Create(output.data(), output.size()));
+  encoded_image_.set_size(output.size());
 
   h264_bitstream_parser_.ParseBitstream(encoded_image_);
 
@@ -257,15 +263,31 @@ int32_t VAAPIH264EncoderWrapper::Encode(
   encoded_image_._encodedWidth = configuration_.width;
   encoded_image_._encodedHeight = configuration_.height;
   encoded_image_.SetRtpTimestamp(input_frame.rtp_timestamp());
+  encoded_image_.SetSimulcastIndex(0);
+  encoded_image_.ntp_time_ms_ = input_frame.ntp_time_ms();
+  encoded_image_.capture_time_ms_ = input_frame.render_time_ms();
+  encoded_image_.rotation_ = input_frame.rotation();
+  encoded_image_.content_type_ = screenshare
+                                     ? VideoContentType::SCREENSHARE
+                                     : VideoContentType::UNSPECIFIED;
+  encoded_image_.timing_.flags = VideoSendTiming::kInvalid;
   encoded_image_.SetColorSpace(input_frame.color_space());
-  encoded_image_._frameType = send_key_frame ? VideoFrameType::kVideoFrameKey
+  // A scheduled IDR is a keyframe even when WebRTC did not request one.
+  const auto nalus = H264::FindNaluIndices(MakeArrayView(output.data(), output.size()));
+  const bool idr = std::any_of(nalus.begin(), nalus.end(), [&](const auto& n) {
+    return n.payload_size && H264::ParseNaluType(output[n.payload_start_offset]) == H264::kIdr;
+  });
+  if (screenshare && idr) {
+    last_screen_idr_us_ = now_us;
+  }
+  encoded_image_._frameType = idr ? VideoFrameType::kVideoFrameKey
                                              : VideoFrameType::kVideoFrameDelta;
   CodecSpecificInfo codec_specific;
   codec_specific.codecType = kVideoCodecH264;
   codec_specific.codecSpecific.H264.packetization_mode = packetization_mode_;
   codec_specific.codecSpecific.H264.temporal_idx = kNoTemporalIdx;
   codec_specific.codecSpecific.H264.base_layer_sync = false;
-  codec_specific.codecSpecific.H264.idr_frame = send_key_frame;
+  codec_specific.codecSpecific.H264.idr_frame = idr;
   encoded_image_callback_->OnEncodedImage(encoded_image_, &codec_specific);
 
   return WEBRTC_VIDEO_CODEC_OK;
@@ -278,6 +300,7 @@ VideoEncoder::EncoderInfo VAAPIH264EncoderWrapper::GetEncoderInfo() const {
   info.scaling_settings = VideoEncoder::ScalingSettings::kOff;
   info.is_hardware_accelerated = true;
   info.supports_simulcast = false;
+  info.requested_resolution_alignment = 2;
   info.preferred_pixel_formats = {VideoFrameBuffer::Type::kI420};
   return info;
 }
@@ -289,7 +312,10 @@ void VAAPIH264EncoderWrapper::SetRates(
     return;
   }
 
-  if (parameters.framerate_fps < 1.0) {
+  if (!std::isfinite(parameters.framerate_fps) ||
+      parameters.framerate_fps < 1.0 ||
+      parameters.framerate_fps >
+          static_cast<double>(std::numeric_limits<int>::max())) {
     RTC_LOG(LS_WARNING) << "Invalid frame rate: " << parameters.framerate_fps;
     return;
   }
@@ -299,15 +325,23 @@ void VAAPIH264EncoderWrapper::SetRates(
     return;
   }
 
-  codec_.maxFramerate = static_cast<uint32_t>(parameters.framerate_fps);
+  const uint32_t new_fps = static_cast<uint32_t>(parameters.framerate_fps);
+  const uint32_t old_fps =
+      static_cast<uint32_t>(std::max(1.0f, configuration_.max_frame_rate));
+  const uint32_t fps_delta = new_fps > old_fps ? new_fps - old_fps : old_fps - new_fps;
+  const bool fps_moved = fps_delta >= std::max<uint32_t>(2u, (old_fps + 19u) / 20u);
+  if (fps_moved) {
+    codec_.maxFramerate = new_fps;
+    configuration_.max_frame_rate = parameters.framerate_fps;
+  }
 
   configuration_.target_bps = parameters.bitrate.GetSpatialLayerSum(0);
-  configuration_.max_frame_rate = parameters.framerate_fps;
+  codec_.maxBitrate = configuration_.target_bps / 1000;
 
   if (configuration_.target_bps) {
     configuration_.SetStreamState(true);
     // Update max_frame_rate/target_bitrate for vaapi encoder.
-    encoder_->UpdateRates(configuration_.max_frame_rate,
+    encoder_->UpdateRates(static_cast<int>(configuration_.max_frame_rate),
                           configuration_.target_bps);
   } else {
     configuration_.SetStreamState(false);

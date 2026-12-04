@@ -222,6 +222,13 @@ class MftH264EncoderImpl : public VideoEncoder {
   bool bitrate_failure_logged_ = false;
   bool hrd_failure_logged_ = false;
   bool runtime_failed_ = false;
+  // This encoder has handed WebRTC a frame since InitEncode (rebuilds keep
+  // it). A stall after that is the GPU or its driver hanging, not an MFT that
+  // cannot take our input, so it gets no in-memory retry.
+  bool delivered_output_ = false;
+  // Release() leaks the transform, its codec API and our D3D device instead
+  // of calling into them: they sit on a hung or removed GPU.
+  bool abandon_on_release_ = false;
   MftProgressWatchdog progress_;
   std::string encoder_name_ = "Windows MFT H264 Encoder";
   DWORD input_stream_id_ = 0;

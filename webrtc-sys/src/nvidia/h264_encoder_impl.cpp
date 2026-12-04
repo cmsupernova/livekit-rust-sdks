@@ -1,6 +1,7 @@
 #include <chrono>
 
 #include "livekit/nvenc_timing.h"
+#include "nvenc_live_rates.h"
 #include "h264_encoder_impl.h"
 
 
@@ -257,6 +258,7 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
   // every frame in `pending_frames_` was submitted under the same
   // configuration.
   output_delay_ = livekit::nvenc_output_delay().load(std::memory_order_relaxed);
+  last_screen_idr_us_ = 0;
   pending_frames_.clear();
 
   // Read once, here, so the preset and the multipass setting
@@ -451,26 +453,18 @@ void NvidiaH264EncoderImpl::ConfigureEncodeParams() {
   nv_encode_config_.rcParams.enableAQ = spatial_aq ? 1 : 0;
   nv_encode_config_.rcParams.aqStrength = spatial_aq ? 8 : 0;
 
-  // --- Screenshare loss-recovery bound (2 s GOP) ----------------------------
+  // --- Screenshare loss-recovery bound (2 s wall-clock IDR) ------------------
   // Field data (two independent viewers logging the same stream) showed that
   // when an uplink loss burst outruns NACK recovery, the receiver freezes for
   // libwebrtc's ~3 s no-decodable-frame timeout before it escalates to a
   // keyframe request. With an infinite GOP that timeout IS the worst case. A
   // 2-second scheduled IDR caps recovery at min(next IDR, PLI) — mean ~1 s,
-  // worst ~2 s — at half the overhead of the old 1 s cadence, whose real sin
-  // (per-SetRates GOP reconfigure hammering rate control several times a
-  // second) is gone now that SetRates is hysteresis-gated. lowDelayKeyFrameScale
-  // above bounds the IDR burst size. Camera streams keep the infinite GOP:
-  // there is no perceptual upside to periodic IDRs there and the bitrate
-  // saving matters more.
+  // worst ~2 s. Because nvEncReconfigureEncoder rejects live gopLength/
+  // idrPeriod updates when framerate changes, keep NVENC's internal GOP
+  // infinite (NVENC_INFINITE_GOPLENGTH, set above) and drive periodic IDRs on
+  // wall-clock time via ScreenIdrDue in Encode(). That avoids stale init-fps
+  // frame counts firing extra IDRs when capture ramps to 60 fps.
   if (codec_.mode == VideoCodecMode::kScreensharing) {
-    const uint32_t gop_seconds = screen_profile_ == 3 ? 10u : 2u;
-    const uint32_t idr_period =
-        std::max<uint32_t>(1u, static_cast<uint32_t>(
-                                   configuration_.max_frame_rate) * gop_seconds);
-    nv_encode_config_.gopLength = idr_period;
-    nv_encode_config_.encodeCodecConfig.h264Config.idrPeriod = idr_period;
-
     // --- Screenshare QP floor ------------------------------------------------
     // CBR with no floor spends the whole budget on a still screen. The
     // one-frame VBV holds each periodic IDR to a coarse QP, and the P-frames
@@ -770,24 +764,16 @@ int32_t NvidiaH264EncoderImpl::Encode(
     nv12_src = nv12_tmp.data();
   }
 
-  bool is_keyframe_needed = false;
-  if (configuration_.key_frame_request && configuration_.sending) {
-    is_keyframe_needed = true;
-  }
-
-  bool send_key_frame =
-      is_keyframe_needed ||
-      (frame_types && (*frame_types)[0] == VideoFrameType::kVideoFrameKey);
-  if (send_key_frame) {
-    is_keyframe_needed = true;
-    configuration_.key_frame_request = false;
-  }
+  // Latch the request across an empty frame or a busy shared texture.
+  if (frame_types && !frame_types->empty() &&
+      frame_types->front() == VideoFrameType::kVideoFrameKey)
+    configuration_.key_frame_request = true;
 
   if (!configuration_.sending) {
     return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
   }
 
-  if (frame_types != nullptr) {
+  if (frame_types && !frame_types->empty()) {
     if ((*frame_types)[0] == VideoFrameType::kEmptyFrame) {
       return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
     }
@@ -834,11 +820,14 @@ int32_t NvidiaH264EncoderImpl::Encode(
     NV_ENC_PIC_PARAMS pic_params = NV_ENC_PIC_PARAMS();
     pic_params.version = NV_ENC_PIC_PARAMS_VER;
     pic_params.encodePicFlags = 0;
-    if (is_keyframe_needed) {
+    const bool screen = codec_.mode == VideoCodecMode::kScreensharing;
+    const int64_t now_us = webrtc::TimeMicros();
+    const bool force_idr = configuration_.key_frame_request ||
+        (screen && livekit::ScreenIdrDue(last_screen_idr_us_, now_us, screen_profile_));
+    if (force_idr) {
       pic_params.encodePicFlags = NV_ENC_PIC_FLAG_FORCEINTRA |
                                   NV_ENC_PIC_FLAG_FORCEIDR |
                                   NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-      configuration_.key_frame_request = false;
     }
 
     PendingFrame pending;
@@ -851,6 +840,7 @@ int32_t NvidiaH264EncoderImpl::Encode(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();
     pending.frame_us = input_frame.timestamp_us();
+    pending.forced_idr = force_idr;
     pending_frames_.push_back(pending);
     livekit::nvenc_note_pending_depth(pending_frames_.size());
     meta_queued = true;
@@ -868,6 +858,10 @@ int32_t NvidiaH264EncoderImpl::Encode(
 
     std::vector<std::vector<uint8_t>> bit_stream;
     encoder_->EncodeFrame(bit_stream, &pic_params);
+    if (force_idr) {
+      configuration_.key_frame_request = false;
+      if (screen) last_screen_idr_us_ = now_us;
+    }
     const uint64_t bitstream_wait_us = encoder_->GetLastBitstreamWaitUs();
 
     const int64_t out_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -894,6 +888,9 @@ int32_t NvidiaH264EncoderImpl::Encode(
       if (result != WEBRTC_VIDEO_CODEC_OK) {
         return result;
       }
+      if (screen && !meta.forced_idr &&
+          encoded_image_._frameType == VideoFrameType::kVideoFrameKey)
+        last_screen_idr_us_ = out_rtc_us;
       // In steady state one EncodeFrame call returns one picture at any
       // output delay (with a delay, an earlier frame's). Classify after
       // parsing the NALs: periodic GOP IDRs are generated by NVENC and are
@@ -960,8 +957,11 @@ int32_t NvidiaH264EncoderImpl::ProcessEncodedFrame(
 
   CodecSpecificInfo codecInfo;
   codecInfo.codecType = kVideoCodecH264;
-  codecInfo.codecSpecific.H264.packetization_mode =
-      H264PacketizationMode::NonInterleaved;
+  codecInfo.codecSpecific.H264.packetization_mode = packetization_mode_;
+  codecInfo.codecSpecific.H264.temporal_idx = kNoTemporalIdx;
+  codecInfo.codecSpecific.H264.idr_frame =
+      encoded_image_._frameType == VideoFrameType::kVideoFrameKey;
+  codecInfo.codecSpecific.H264.base_layer_sync = false;
 
   const auto result =
       encoded_image_callback_->OnEncodedImage(encoded_image_, &codecInfo);
@@ -1029,8 +1029,8 @@ void NvidiaH264EncoderImpl::SetRates(
           : old_target_bps - new_target_bps;
   const uint32_t bitrate_threshold =
       std::max<uint32_t>(100000u, old_target_bps / 20u);
-  const bool framerate_changed =
-      new_framerate != static_cast<uint32_t>(configuration_.max_frame_rate);
+  const bool framerate_changed = livekit::LiveFramerateChanged(
+      static_cast<uint32_t>(configuration_.max_frame_rate), new_framerate);
   if (bitrate_delta < bitrate_threshold && !framerate_changed) {
     configuration_.SetStreamState(new_target_bps > 0);
     return;
@@ -1038,32 +1038,8 @@ void NvidiaH264EncoderImpl::SetRates(
 
   const auto previous_config = nv_encode_config_;
   const auto previous_initialize = nv_initialize_params_;
-  nv_encode_config_.rcParams.averageBitRate = new_target_bps;
-  // Inert in CBR mode (NVENC ignores maxBitRate); kept for VBR parity.
-  nv_encode_config_.rcParams.maxBitRate =
-      new_target_bps + new_target_bps / 4;
-  nv_initialize_params_.frameRateNum = new_framerate;
-  nv_initialize_params_.frameRateDen = 1;
-  nv_encode_config_.rcParams.vbvBufferSize = FrameSizedVbvBuffer(
-      new_target_bps, nv_initialize_params_.frameRateNum,
-      nv_initialize_params_.frameRateDen);
-  nv_encode_config_.rcParams.vbvInitialDelay =
-      nv_encode_config_.rcParams.vbvBufferSize;
-
-  // Keep the screenshare GOP at the selected wall-clock duration at the
-  // CURRENT framerate. gopLength is
-  // frame-based, so a GOP sized at the initial fps drifts to many seconds of
-  // wall clock once the framerate drops (a 120-frame GOP is ~18 s at the
-  // 6.7 fps idle keep-alive rate), quietly unbounding loss recovery again.
-  // This only runs on hysteresis-approved reconfigures, so it adds no extra
-  // rate-control churn.
-  if (codec_.mode == VideoCodecMode::kScreensharing) {
-    const uint32_t gop_seconds = screen_profile_ == 3 ? 10u : 2u;
-    const uint32_t idr_period =
-        std::max<uint32_t>(1u, new_framerate * gop_seconds);
-    nv_encode_config_.gopLength = idr_period;
-    nv_encode_config_.encodeCodecConfig.h264Config.idrPeriod = idr_period;
-  }
+  livekit::SetLiveNvencRate(nv_initialize_params_, nv_encode_config_,
+      new_target_bps, new_framerate, FrameSizedVbvBuffer(new_target_bps, new_framerate, 1));
 
   NV_ENC_RECONFIGURE_PARAMS reconfigure_params = {};
   reconfigure_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;

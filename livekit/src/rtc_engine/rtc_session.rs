@@ -1624,9 +1624,10 @@ impl SessionInner {
                 let mime_type = codec.mime_type.to_lowercase();
                 if mime_type == format!("video/{}", options.video_codec.as_str()) {
                     if let Some(sdp_fmtp_line) = codec.sdp_fmtp_line.as_ref() {
-                        // for h264 codecs that have sdpFmtpLine available, use only if the
-                        // profile-level-id is 42e01f for cross-browser compatibility
-                        if sdp_fmtp_line.contains("profile-level-id=42e01f") {
+                        // Prefer Constrained Baseline (42e0xx) across all levels for universal
+                        // cross-browser/decoder compatibility while preserving encoder factory
+                        // order (so hardware 42e034 Level 5.2 stays ahead of OpenH264 42e01f).
+                        if sdp_fmtp_line.contains("profile-level-id=42e0") {
                             matched.push(codec);
                             continue;
                         }

@@ -63,9 +63,16 @@ bool NvidiaH265DecoderImpl::Configure(const Settings& settings) {
   int maxWidth = 4096;
   int maxHeight = 4096;
 
-  decoder_ = std::make_unique<NvDecoder>(
-      cu_context_, false, cudaVideoCodec_HEVC, true, false, nullptr, nullptr,
-      false, maxWidth, maxHeight);
+  try {
+    decoder_ = std::make_unique<NvDecoder>(
+        cu_context_, false, cudaVideoCodec_HEVC, true, false, nullptr, nullptr,
+        false, maxWidth, maxHeight);
+  } catch (const NVDECException& e) {
+    RTC_LOG(LS_ERROR) << "Failed to create NvDecoder (HEVC): " << e.what();
+    decoder_.reset();
+    return false;
+  }
+  is_configured_decoder_ = false;
   return true;
 }
 
@@ -76,6 +83,13 @@ int32_t NvidiaH265DecoderImpl::RegisterDecodeCompleteCallback(
 }
 
 int32_t NvidiaH265DecoderImpl::Release() {
+  if (decoder_) {
+    if (cu_context_) {
+      cuCtxSetCurrent(cu_context_);
+    }
+    decoder_.reset();
+  }
+  is_configured_decoder_ = false;
   buffer_pool_.Release();
   return WEBRTC_VIDEO_CODEC_OK;
 }
@@ -83,19 +97,13 @@ int32_t NvidiaH265DecoderImpl::Release() {
 int32_t NvidiaH265DecoderImpl::Decode(const EncodedImage& input_image,
                                       bool /*missing_frames*/,
                                       int64_t /*render_time_ms*/) {
-  CUcontext current;
-  if (!ck(cuCtxGetCurrent(&current))) {
-    RTC_LOG(LS_ERROR) << "decode failed on cuCtxGetCurrent";
+  if (!decoder_ || !cu_context_ || decoded_complete_callback_ == nullptr) {
+    RTC_LOG(LS_ERROR) << "decode failed: decoder or callback uninitialized";
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
-  if (current != cu_context_) {
-    RTC_LOG(LS_ERROR)
-        << "decode failed: current context does not match held context";
-    return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-  }
-  if (decoded_complete_callback_ == nullptr) {
-    RTC_LOG(LS_ERROR) << "decode failed: decoded_complete_callback_ not set";
-    return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+  if (!ck(cuCtxSetCurrent(cu_context_))) {
+    RTC_LOG(LS_ERROR) << "decode failed on cuCtxSetCurrent";
+    return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
   }
   if (!input_image.data() || !input_image.size()) {
     RTC_LOG(LS_ERROR) << "decode failed: input image is null";
@@ -103,18 +111,27 @@ int32_t NvidiaH265DecoderImpl::Decode(const EncodedImage& input_image,
   }
 
   int nFrameReturned = 0;
-  do {
+  try {
     nFrameReturned = decoder_->Decode(
         input_image.data(), static_cast<int>(input_image.size()),
         CUVID_PKT_TIMESTAMP, input_image.RtpTimestamp());
-  } while (nFrameReturned == 0);
+  } catch (const NVDECException& e) {
+    RTC_LOG(LS_ERROR) << "NVDEC HEVC decode failed: " << e.what();
+    return is_configured_decoder_ ? WEBRTC_VIDEO_CODEC_ERROR
+                                  : WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+  }
+
+  if (nFrameReturned <= 0) {
+    return WEBRTC_VIDEO_CODEC_OK;
+  }
 
   is_configured_decoder_ = true;
 
   if (decoder_->GetOutputFormat() != cudaVideoSurfaceFormat_NV12) {
-    RTC_LOG(LS_ERROR) << "not supported output format: "
-                      << decoder_->GetOutputFormat();
-    return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
+    RTC_LOG(LS_WARNING) << "NVDEC HEVC output format unsupported: "
+                        << decoder_->GetOutputFormat()
+                        << "; falling back to software decoder";
+    return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
   }
 
   const ColorSpace& color_space =
@@ -123,12 +140,18 @@ int32_t NvidiaH265DecoderImpl::Decode(const EncodedImage& input_image,
                                      decoder_->GetVideoFormatInfo());
 
   for (int i = 0; i < nFrameReturned; i++) {
-    int64_t timeStamp;
+    int64_t timeStamp = 0;
     uint8_t* pFrame = decoder_->GetFrame(&timeStamp);
+    if (!pFrame) {
+      continue;
+    }
 
     webrtc::scoped_refptr<webrtc::I420Buffer> i420_buffer =
         buffer_pool_.CreateI420Buffer(decoder_->GetWidth(),
                                       decoder_->GetHeight());
+    if (!i420_buffer) {
+      return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+    }
 
     int result = libyuv::NV12ToI420(
         pFrame, decoder_->GetDeviceFramePitch(),
