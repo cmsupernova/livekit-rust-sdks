@@ -1576,20 +1576,22 @@ impl RoomSession {
             async move {
                 let mut set = tokio::task::JoinSet::new();
 
-                for (_, publication) in published_tracks {
-                    let track = publication.track().unwrap();
-
+                for previous_sid in published_tracks.into_keys() {
                     let lp = session.local_participant.clone();
                     let republish = async move {
-                        // Only "really" used to send LocalTrackUnpublished event (Since we don't
-                        // really need to remove the RtpSender since we know
-                        // we are using a new RtcSession,
-                        // so new PeerConnetions)
-
-                        let _ = lp.unpublish_track(&publication.sid()).await;
-                        if let Err(err) =
-                            lp.publish_track(track.clone(), publication.publish_options()).await
-                        {
+                        // Unpublishing is only "really" used to send the LocalTrackUnpublished
+                        // event: the RtcSession is new, so are its PeerConnections and senders.
+                        //
+                        // The SIDs were snapshotted above. An explicit unpublish (a camera or
+                        // share stopped during the reconnect) can remove a publication before
+                        // this runs; then there is nothing to republish. This used to
+                        // `publication.track().unwrap()` here, and that panic ended the whole
+                        // task, so no track was republished (upstream #1629).
+                        let Some((track, options)) = lp.take_track_for_republish(&previous_sid)
+                        else {
+                            return;
+                        };
+                        if let Err(err) = lp.publish_track(track.clone(), options).await {
                             log::error!(
                                 "failed to republish track {} after rtc_engine restarted: {}",
                                 track.name(),
