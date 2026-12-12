@@ -46,8 +46,18 @@ impl NativeAudioStream {
         num_channels: i32,
         queue_size_frames: Option<usize>,
     ) -> Self {
+        Self::with_pool(audio_track, sample_rate, num_channels, queue_size_frames, None)
+    }
+
+    pub fn with_pool(
+        audio_track: RtcAudioTrack,
+        sample_rate: i32,
+        num_channels: i32,
+        queue_size_frames: Option<usize>,
+        pool: Option<AudioBufferPool>,
+    ) -> Self {
         let frame_queue = Arc::new(AudioFrameQueue::new(queue_size_frames));
-        let observer = Arc::new(AudioTrackObserver { frame_queue: frame_queue.clone() });
+        let observer = Arc::new(AudioTrackObserver { frame_queue: frame_queue.clone(), pool });
         let native_sink = sys_at::ffi::new_native_audio_sink(
             Box::new(sys_at::AudioSinkWrapper::new(observer.clone())),
             sample_rate,
@@ -94,7 +104,46 @@ impl Stream for NativeAudioStream {
     }
 }
 
+/// Optional bounded storage for decoded PCM. One pool per stream. Both
+/// endpoints fall back immediately on contention, without waiting on audio.
+#[derive(Clone)]
+pub struct AudioBufferPool {
+    samples: usize,
+    free: Arc<Mutex<Vec<Vec<i16>>>>,
+}
+
+impl AudioBufferPool {
+    /// Preallocate `count` buffers of `samples` interleaved samples each.
+    pub fn new(count: usize, samples: usize) -> Self {
+        let buffers = (0..count).map(|_| Vec::with_capacity(samples)).collect();
+        Self { samples, free: Arc::new(Mutex::new(buffers)) }
+    }
+
+    fn copy(&self, data: &[i16]) -> Vec<i16> {
+        if data.len() == self.samples {
+            if let Some(mut buf) = self.free.try_lock().and_then(|mut pool| pool.pop()) {
+                buf.extend_from_slice(data);
+                return buf;
+            }
+        }
+        data.to_vec()
+    }
+
+    /// Give back the owned PCM after the application has consumed it.
+    pub fn recycle(&self, mut buf: Vec<i16>) {
+        if buf.capacity() == self.samples {
+            if let Some(mut pool) = self.free.try_lock() {
+                if pool.len() < pool.capacity() {
+                    buf.clear();
+                    pool.push(buf);
+                }
+            }
+        }
+    }
+}
+
 pub struct AudioTrackObserver {
+    pool: Option<AudioBufferPool>,
     frame_queue: Arc<AudioFrameQueue>,
 }
 
@@ -103,7 +152,11 @@ impl sys_at::AudioSink for AudioTrackObserver {
         self.frame_queue.push((
             Instant::now(),
             AudioFrame {
-                data: data.to_owned().into(),
+                data: self
+                    .pool
+                    .as_ref()
+                    .map_or_else(|| data.to_vec(), |pool| pool.copy(data))
+                    .into(),
                 sample_rate: sample_rate as u32,
                 num_channels: nb_channels as u32,
                 samples_per_channel: nb_frames as u32,
@@ -256,6 +309,21 @@ mod tests {
 
     use super::AudioFrameQueue;
     use crate::audio_frame::AudioFrame;
+
+    #[test]
+    fn pcm_pool_reuses_only_matching_storage_and_never_waits() {
+        let pool = super::AudioBufferPool::new(1, 4);
+        let buf = pool.copy(&[1; 4]);
+        let ptr = buf.as_ptr();
+        pool.recycle(buf);
+        pool.recycle(pool.copy(&[2; 5]));
+        let reused = pool.copy(&[3; 4]);
+        assert_eq!(reused.as_ptr(), ptr);
+        assert_eq!(reused, [3; 4]);
+        let _busy = pool.free.lock();
+        assert_eq!(pool.copy(&[4; 4]), [4; 4]);
+        pool.recycle(reused);
+    }
 
     fn test_frame(marker: i16) -> super::TimedFrame {
         (

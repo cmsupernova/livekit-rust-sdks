@@ -26,6 +26,7 @@ pub mod native {
     use livekit_runtime::Stream;
 
     use super::stream_imp;
+    pub use super::stream_imp::AudioBufferPool;
     use crate::{audio_frame::AudioFrame, audio_track::RtcAudioTrack};
 
     const DEFAULT_QUEUE_SIZE_FRAMES: usize = 10;
@@ -67,6 +68,24 @@ pub mod native {
                     sample_rate,
                     num_channels,
                     Some(DEFAULT_QUEUE_SIZE_FRAMES),
+                ),
+            }
+        }
+
+        /// Same queue and drop policy as `new`, with optional application PCM recycling.
+        pub fn with_buffer_pool(
+            audio_track: RtcAudioTrack,
+            sample_rate: i32,
+            num_channels: i32,
+            pool: AudioBufferPool,
+        ) -> Self {
+            Self {
+                handle: stream_imp::NativeAudioStream::with_pool(
+                    audio_track,
+                    sample_rate,
+                    num_channels,
+                    Some(DEFAULT_QUEUE_SIZE_FRAMES),
+                    Some(pool),
                 ),
             }
         }

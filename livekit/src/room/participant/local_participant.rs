@@ -379,94 +379,43 @@ impl LocalParticipant {
         Ok(publication)
     }
 
+    async fn update_metadata(&self, update: proto::UpdateParticipantMetadata) -> RoomResult<()> {
+        let session = self.inner.rtc_engine.session();
+        let response = timeout(REQUEST_TIMEOUT, session.update_metadata(update))
+            .await
+            .map_err(|_| EngineError::Signal(SignalError::Timeout("request timeout".into())))??;
+        match response.reason() {
+            Reason::Ok => Ok(()),
+            reason => Err(RoomError::Request { reason, message: response.message }),
+        }
+    }
+
     pub async fn set_metadata(&self, metadata: String) -> RoomResult<()> {
-        if let Ok(response) = timeout(REQUEST_TIMEOUT, {
-            let request_id = self.inner.rtc_engine.session().signal_client().next_request_id();
-            self.inner
-                .rtc_engine
-                .send_request(proto::signal_request::Message::UpdateMetadata(
-                    proto::UpdateParticipantMetadata {
-                        metadata,
-                        name: self.name(),
-                        attributes: Default::default(),
-                        request_id,
-                        ..Default::default()
-                    },
-                ))
-                .await;
-            self.inner.rtc_engine.get_response(request_id)
+        self.update_metadata(proto::UpdateParticipantMetadata {
+            metadata,
+            name: self.name(),
+            ..Default::default()
         })
         .await
-        {
-            match response.reason() {
-                Reason::Ok => Ok(()),
-                reason => Err(RoomError::Request { reason, message: response.message }),
-            }
-        } else {
-            Err(RoomError::Engine(EngineError::Signal(SignalError::Timeout(
-                "request timeout".into(),
-            ))))
-        }
     }
 
     pub async fn set_attributes(&self, attributes: HashMap<String, String>) -> RoomResult<()> {
-        if let Ok(response) = timeout(REQUEST_TIMEOUT, {
-            let request_id = self.inner.rtc_engine.session().signal_client().next_request_id();
-            self.inner
-                .rtc_engine
-                .send_request(proto::signal_request::Message::UpdateMetadata(
-                    proto::UpdateParticipantMetadata {
-                        attributes,
-                        metadata: self.metadata(),
-                        name: self.name(),
-                        request_id,
-                        ..Default::default()
-                    },
-                ))
-                .await;
-            self.inner.rtc_engine.get_response(request_id)
+        self.update_metadata(proto::UpdateParticipantMetadata {
+            attributes,
+            metadata: self.metadata(),
+            name: self.name(),
+            ..Default::default()
         })
         .await
-        {
-            match response.reason() {
-                Reason::Ok => Ok(()),
-                reason => Err(RoomError::Request { reason, message: response.message }),
-            }
-        } else {
-            Err(RoomError::Engine(EngineError::Signal(SignalError::Timeout(
-                "request timeout".into(),
-            ))))
-        }
     }
 
     pub async fn set_name(&self, name: String) -> RoomResult<()> {
-        if let Ok(response) = timeout(REQUEST_TIMEOUT, {
-            let request_id = self.inner.rtc_engine.session().signal_client().next_request_id();
-            self.inner
-                .rtc_engine
-                .send_request(proto::signal_request::Message::UpdateMetadata(
-                    proto::UpdateParticipantMetadata {
-                        name,
-                        metadata: self.metadata(),
-                        attributes: Default::default(),
-                        request_id,
-                        ..Default::default()
-                    },
-                ))
-                .await;
-            self.inner.rtc_engine.get_response(request_id)
+        self.update_metadata(proto::UpdateParticipantMetadata {
+            name,
+            metadata: self.metadata(),
+            ..Default::default()
         })
         .await
-        {
-            match response.reason() {
-                Reason::Ok => Ok(()),
-                reason => Err(RoomError::Request { reason, message: response.message }),
-            }
-        } else {
-            Err(RoomError::Engine(EngineError::Signal(SignalError::Timeout(
-                "request timeout".into(),
-            ))))
-        }
     }
 
     pub async fn send_chat_message(

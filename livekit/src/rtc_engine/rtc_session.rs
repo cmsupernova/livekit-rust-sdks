@@ -41,6 +41,7 @@ use tokio::sync::{
     oneshot, watch, Notify,
 };
 
+use super::pending::Pending;
 use super::{rtc_events, EngineError, EngineOptions, EngineResult, SimulateScenario};
 use crate::{
     id::ParticipantIdentity,
@@ -351,7 +352,7 @@ struct SessionInner {
     /// Mapping from SDP mid to track ID, used for track resolution in single PC mode
     mid_to_track_id: Mutex<HashMap<String, String>>,
 
-    pending_tracks: Mutex<HashMap<String, oneshot::Sender<proto::TrackInfo>>>,
+    pending_tracks: Pending<String, proto::TrackInfo>,
 
     // Publisher data channels
     // used to send data to other participants (The SFU forwards the messages)
@@ -387,7 +388,7 @@ struct SessionInner {
     negotiation_debouncer: Mutex<Option<Debouncer>>,
     negotiation_queue: NegotiationQueue,
 
-    pending_requests: Mutex<HashMap<u32, oneshot::Sender<proto::RequestResponse>>>,
+    pending_requests: Pending<u32, proto::RequestResponse>,
 
     e2ee_manager: Option<E2eeManager>,
     subscriber_primary: bool,
@@ -792,8 +793,19 @@ impl RtcSession {
         self.inner.data_channel_receive_states()
     }
 
-    pub async fn get_response(&self, request_id: u32) -> proto::RequestResponse {
-        self.inner.get_response(request_id).await
+    pub(crate) async fn update_metadata(
+        &self,
+        mut update: proto::UpdateParticipantMetadata,
+    ) -> EngineResult<proto::RequestResponse> {
+        let client = &self.inner.signal_client;
+        let request_id = client.next_request_id();
+        update.request_id = request_id;
+        let send = client.send(proto::signal_request::Message::UpdateMetadata(update));
+        self.inner
+            .pending_requests
+            .request(request_id, send)
+            .await
+            .map_err(|reason| EngineError::Internal(reason.into()))
     }
 }
 
@@ -1164,8 +1176,7 @@ impl SessionInner {
                     self.emitter.send(SessionEvent::ConnectionQuality { updates: quality.updates });
             }
             proto::signal_response::Message::TrackPublished(publish_res) => {
-                let mut pending_tracks = self.pending_tracks.lock();
-                if let Some(tx) = pending_tracks.remove(&publish_res.cid) {
+                if let Some(tx) = self.pending_tracks.remove(&publish_res.cid) {
                     let _ = tx.send(publish_res.track.unwrap());
                 }
             }
@@ -1188,8 +1199,7 @@ impl SessionInner {
                     _ = self.emitter.send(SessionEvent::LocalDataTrackInput(event.into()));
                     return Ok(());
                 }
-                let mut pending_requests = self.pending_requests.lock();
-                if let Some(tx) = pending_requests.remove(&request_response.request_id) {
+                if let Some(tx) = self.pending_requests.remove(&request_response.request_id) {
                     let _ = tx.send(request_response);
                 }
             }
@@ -1540,36 +1550,25 @@ impl SessionInner {
     }
 
     async fn add_track(&self, req: proto::AddTrackRequest) -> EngineResult<proto::TrackInfo> {
-        let (tx, rx) = oneshot::channel();
         let cid = req.cid.clone();
+        let send = self.signal_client.send(proto::signal_request::Message::AddTrack(req));
+        match livekit_runtime::timeout(
+            TRACK_PUBLISH_TIMEOUT,
+            self.pending_tracks.request(cid, send),
+        )
+        .await
         {
-            let mut pendings_tracks = self.pending_tracks.lock();
-            if pendings_tracks.contains_key(&req.cid) {
-                Err(EngineError::Internal("track already published".into()))?;
-            }
-
-            pendings_tracks.insert(cid.clone(), tx);
-        }
-
-        self.signal_client.send(proto::signal_request::Message::AddTrack(req)).await;
-
-        // Wait the result from the server (TrackInfo)
-        tokio::select! {
-            Ok(info) = rx => Ok(info),
-            _ = sleep(TRACK_PUBLISH_TIMEOUT) => {
-                self.pending_tracks.lock().remove(&cid);
-                Err(EngineError::Internal("track publication timed out, no response received from the server".into()))
-            },
-            else => {
-                Err(EngineError::Internal("track publication cancelled".into()))
-            }
+            Ok(Ok(info)) => Ok(info),
+            Ok(Err(reason)) => Err(EngineError::Internal(reason.into())),
+            Err(_) => Err(EngineError::Internal(
+                "track publication timed out, no response received from the server".into(),
+            )),
         }
     }
 
     fn remove_track(&self, sender: RtpSender) -> EngineResult<()> {
         if let Some(track) = sender.track() {
-            let mut pending_tracks = self.pending_tracks.lock();
-            pending_tracks.remove(&track.id());
+            self.pending_tracks.remove(&track.id());
         }
 
         self.publisher_pc.peer_connection().remove_track(sender)?;
@@ -2140,12 +2139,6 @@ impl SessionInner {
                 last_seq: *last_seq,
             })
             .collect()
-    }
-
-    async fn get_response(&self, request_id: u32) -> proto::RequestResponse {
-        let (tx, rx) = oneshot::channel();
-        self.pending_requests.lock().insert(request_id, tx);
-        rx.await.unwrap()
     }
 }
 

@@ -43,6 +43,7 @@ use crate::{ChatMessage, E2eeManager, TranscriptionSegment};
 mod dc_sender;
 pub mod lk_runtime;
 mod peer_transport;
+mod pending;
 mod rtc_events;
 mod rtc_session;
 
@@ -365,11 +366,6 @@ impl RtcEngine {
         let session = self.inner.running_handle.read().session.clone();
         session.signal_client().send(msg).await // Returns () and automatically queues the message
                                                 // on fail
-    }
-
-    pub async fn get_response(&self, request_id: u32) -> proto::RequestResponse {
-        let session = self.inner.running_handle.read().session.clone();
-        session.get_response(request_id).await
     }
 
     pub async fn get_stats(&self) -> EngineResult<SessionStats> {
