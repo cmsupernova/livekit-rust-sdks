@@ -14,6 +14,13 @@ namespace {
 
 constexpr char kStorage[] = "d3d11-nv12-keyed-mutex";
 
+// Optional producer protocol (Rift gpu_converter.rs). On the original
+// texture object, not the encoder's opened view. A single producer checks
+// for zero before drawing, then wraps the frame before the next draw.
+// The keyed mutex alone protects only the GPU copy, not time in WebRTC.
+constexpr GUID kFrameLease = {0x33ad49d6, 0xd023, 0x49be,
+    {0xa9, 0x61, 0x34, 0x9b, 0xc3, 0xfa, 0x6a, 0x87}};
+
 // RTC_LOG formats each argument on its own, so std::hex never reaches the
 // value after it.
 std::string Hex(HRESULT hr) {
@@ -123,9 +130,20 @@ webrtc::scoped_refptr<D3D11TextureBuffer> D3D11TextureBuffer::Create(
       FAILED(resource->GetSharedHandle(&handle)) || !handle ||
       (expected_handle && expected_handle != handle))
     return nullptr;
+  UINT held = 0;
+  UINT size = sizeof(held);
+  const HRESULT hr = texture->GetPrivateData(kFrameLease, &size, &held);
+  const bool leased = hr != DXGI_ERROR_NOT_FOUND;
+  if (leased) {
+    if (FAILED(hr) || size != sizeof(held) || held != 0)
+      return nullptr;
+    held = 1;
+    if (FAILED(texture->SetPrivateData(kFrameLease, sizeof(held), &held)))
+      return nullptr;
+  }
   return webrtc::make_ref_counted<D3D11TextureBuffer>(
       Microsoft::WRL::ComPtr<ID3D11Texture2D>(texture), handle, texture_id,
-      adapter_luid, width, height);
+      adapter_luid, width, height, leased);
 }
 
 D3D11TextureBuffer::D3D11TextureBuffer(
@@ -134,13 +152,25 @@ D3D11TextureBuffer::D3D11TextureBuffer(
     uint64_t texture_id,
     uint64_t adapter_luid,
     int width,
-    int height)
+    int height,
+    bool leased)
     : texture_(std::move(texture)),
       shared_handle_(shared_handle),
       texture_id_(texture_id),
       adapter_luid_(adapter_luid),
       width_(width),
-      height_(height) {}
+      height_(height),
+      leased_(leased) {}
+
+D3D11TextureBuffer::~D3D11TextureBuffer() {
+  // Also runs for dropped frames which never reached the encoder. No
+  // access to the capture context or producer's ring from this thread.
+  if (leased_) {
+    const UINT free = 0;
+    if (FAILED(texture_->SetPrivateData(kFrameLease, sizeof(free), &free)))
+      RTC_LOG(LS_WARNING) << "Could not return shared NV12 texture";
+  }
+}
 
 D3D11TextureBuffer* D3D11TextureBuffer::From(webrtc::VideoFrameBuffer* buffer) {
   // No RTTI in this build. The storage tag is unique to this class, so a

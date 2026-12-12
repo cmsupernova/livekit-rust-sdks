@@ -139,9 +139,15 @@ int32_t NvidiaH265EncoderImpl::InitEncode(
   GUID encodeGuid = NV_ENC_CODEC_HEVC_GUID;
   GUID presetGuid = NV_ENC_PRESET_P5_GUID;
 
-  encoder_->CreateDefaultEncoderParams(&nv_initialize_params_, encodeGuid,
-                                       presetGuid,
-                                       NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+  try {
+    encoder_->CreateDefaultEncoderParams(&nv_initialize_params_, encodeGuid,
+                                         presetGuid,
+                                         NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+  } catch (const NVENCException& e) {
+    RTC_LOG(LS_ERROR) << "Failed to configure HEVC NVENC: " << e.what();
+    encoder_.reset();
+    return WEBRTC_VIDEO_CODEC_ERROR;
+  }
 
   nv_initialize_params_.frameRateNum =
       static_cast<uint32_t>(configuration_.max_frame_rate);

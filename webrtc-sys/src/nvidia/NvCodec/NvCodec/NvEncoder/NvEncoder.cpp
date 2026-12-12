@@ -56,7 +56,7 @@ NvEncoder::NvEncoder(NV_ENC_DEVICE_TYPE eDeviceType,
       m_hEncoder(nullptr) {
   LoadNvEncApi();
 
-  if (!m_nvenc.nvEncOpenEncodeSession) {
+  if (!m_nvenc.nvEncOpenEncodeSessionEx) {
     m_nEncoderBuffer = 0;
     NVENC_THROW_ERROR("EncodeAPI not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
   }
@@ -89,7 +89,7 @@ void NvEncoder::LoadNvEncApi() {
         NV_ENC_ERR_NO_ENCODE_DEVICE);
   }
 
-  m_hModule = hModule;
+  m_hModule.reset(hModule);
 
   typedef NVENCSTATUS(NVENCAPI *
                       NvEncodeAPIGetMaxSupportedVersion_Type)(uint32_t*);
@@ -103,6 +103,10 @@ void NvEncoder::LoadNvEncApi() {
           hModule, "NvEncodeAPIGetMaxSupportedVersion");
 #endif
 
+  if (!NvEncodeAPIGetMaxSupportedVersion) {
+    NVENC_THROW_ERROR("Missing NvEncodeAPIGetMaxSupportedVersion",
+                      NV_ENC_ERR_INVALID_VERSION);
+  }
   uint32_t version = 0;
   uint32_t currentVersion =
       (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
@@ -138,14 +142,14 @@ void NvEncoder::LoadNvEncApi() {
 
 NvEncoder::~NvEncoder() {
   DestroyHWEncoder();
-  if (m_hModule) {
+}
+
+void NvEncoder::ModuleCloser::operator()(void* module) const noexcept {
 #if defined(_WIN32)
-    FreeLibrary((HMODULE)m_hModule);
+  FreeLibrary(static_cast<HMODULE>(module));
 #else
-    dlclose(m_hModule);
+  dlclose(module);
 #endif
-    m_hModule = nullptr;
-  }
 }
 
 void NvEncoder::CreateDefaultEncoderParams(
@@ -198,25 +202,20 @@ void NvEncoder::CreateDefaultEncoderParams(
 
   NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER,
                                        {NV_ENC_CONFIG_VER}};
-  m_nvenc.nvEncGetEncodePresetConfig(m_hEncoder, codecGuid, presetGuid,
-                                     &presetConfig);
-  memcpy(pIntializeParams->encodeConfig, &presetConfig.presetCfg,
-         sizeof(NV_ENC_CONFIG));
-  pIntializeParams->encodeConfig->frameIntervalP = 1;
-  pIntializeParams->encodeConfig->gopLength = NVENC_INFINITE_GOPLENGTH;
-
-  pIntializeParams->encodeConfig->rcParams.rateControlMode =
-      NV_ENC_PARAMS_RC_CONSTQP;
-
   if (!m_bMotionEstimationOnly) {
     pIntializeParams->tuningInfo = tuningInfo;
-    NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER,
-                                         {NV_ENC_CONFIG_VER}};
-    m_nvenc.nvEncGetEncodePresetConfigEx(m_hEncoder, codecGuid, presetGuid,
-                                         tuningInfo, &presetConfig);
+    NVENC_API_CALL(m_nvenc.nvEncGetEncodePresetConfigEx(
+        m_hEncoder, codecGuid, presetGuid, tuningInfo, &presetConfig));
     memcpy(pIntializeParams->encodeConfig, &presetConfig.presetCfg,
            sizeof(NV_ENC_CONFIG));
   } else {
+    NVENC_API_CALL(m_nvenc.nvEncGetEncodePresetConfig(
+        m_hEncoder, codecGuid, presetGuid, &presetConfig));
+    *pIntializeParams->encodeConfig = presetConfig.presetCfg;
+    pIntializeParams->encodeConfig->frameIntervalP = 1;
+    pIntializeParams->encodeConfig->gopLength = NVENC_INFINITE_GOPLENGTH;
+    pIntializeParams->encodeConfig->rcParams.rateControlMode =
+        NV_ENC_PARAMS_RC_CONSTQP;
     m_encodeConfig.version = NV_ENC_CONFIG_VER;
     m_encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
     m_encodeConfig.rcParams.constQP = {28, 31, 25};
@@ -365,9 +364,9 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams) {
     NV_ENC_PRESET_CONFIG presetConfig = {NV_ENC_PRESET_CONFIG_VER,
                                          {NV_ENC_CONFIG_VER}};
     if (!m_bMotionEstimationOnly) {
-      m_nvenc.nvEncGetEncodePresetConfigEx(
+      NVENC_API_CALL(m_nvenc.nvEncGetEncodePresetConfigEx(
           m_hEncoder, pEncoderParams->encodeGUID, pEncoderParams->presetGUID,
-          pEncoderParams->tuningInfo, &presetConfig);
+          pEncoderParams->tuningInfo, &presetConfig));
       memcpy(&m_encodeConfig, &presetConfig.presetCfg, sizeof(NV_ENC_CONFIG));
       if (m_bOutputInVideoMemory &&
           pEncoderParams->encodeGUID == NV_ENC_CODEC_AV1_GUID) {
@@ -405,18 +404,27 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams) {
                      m_nExtraOutputDelay;
   m_nOutputDelay = m_nEncoderBuffer - 1;
 
-  if (!m_bOutputInVideoMemory) {
+  if (!m_bOutputInVideoMemory && m_initializeParams.enableEncodeAsync) {
     m_vpCompletionEvent.resize(m_nEncoderBuffer, nullptr);
   }
 
 #if defined(_WIN32)
   for (uint32_t i = 0; i < m_vpCompletionEvent.size(); i++) {
-    m_vpCompletionEvent[i] = CreateEvent(NULL, FALSE, FALSE, NULL);
+    HANDLE event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (!event) {
+      NVENC_THROW_ERROR("Cannot create NVENC completion event",
+                        NV_ENC_ERR_OUT_OF_MEMORY);
+    }
     if (!m_bIsDX12Encode) {
       NV_ENC_EVENT_PARAMS eventParams = {NV_ENC_EVENT_PARAMS_VER};
-      eventParams.completionEvent = m_vpCompletionEvent[i];
-      m_nvenc.nvEncRegisterAsyncEvent(m_hEncoder, &eventParams);
+      eventParams.completionEvent = event;
+      const auto status = m_nvenc.nvEncRegisterAsyncEvent(m_hEncoder, &eventParams);
+      if (status != NV_ENC_SUCCESS) {
+        CloseHandle(event);
+        NVENC_THROW_ERROR("Cannot register NVENC completion event", status);
+      }
     }
+    m_vpCompletionEvent[i] = event;
   }
 #endif
 
@@ -531,7 +539,14 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>>& vPacket,
 
   if (nvStatus == NV_ENC_SUCCESS || nvStatus == NV_ENC_ERR_NEED_MORE_INPUT) {
     m_iToSend++;
-    GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
+    try {
+      GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
+    } catch (const NVENCException&) {
+      // The auto-reset event may already have been consumed. Do not wait
+      // for that same packet a second time while unwinding the session.
+      m_flushAttempted = true;
+      throw;
+    }
     const auto t_done = std::chrono::steady_clock::now();
     // Only when a packet actually came back. With a non-zero output delay the
     // first calls return nothing and complete instantly; counting those as
@@ -547,6 +562,15 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>>& vPacket,
               .count());
     }
   } else {
+    if (nvStatus == NV_ENC_ERR_ENCODER_BUSY) {
+      // The picture was refused. Return the mapping before trying this
+      // slot again; a failed unmap is a session failure, not a busy drop.
+      if (m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedInputBuffers[bfrIdx])
+          != NV_ENC_SUCCESS) {
+        NVENC_THROW_ERROR("NVENC busy unmap failed", NV_ENC_ERR_GENERIC);
+      }
+      m_vMappedInputBuffers[bfrIdx] = nullptr;
+    }
     NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
   }
 }
@@ -624,6 +648,11 @@ void NvEncoder::SendEOS() {
 
 void NvEncoder::EndEncode(std::vector<std::vector<uint8_t>>& vPacket) {
   vPacket.clear();
+  // Release and UnregisterInputResources both drain. Never submit a
+  // second EOS or re-enter a failed completion wait during destruction.
+  if (m_flushAttempted || m_completionFailed)
+    return;
+  m_flushAttempted = true;
   if (!IsHWEncoderInitialized()) {
     NVENC_THROW_ERROR("Encoder device not initialized",
                       NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
@@ -773,7 +802,7 @@ void NvEncoder::RegisterInputResources(std::vector<void*> inputframes,
 }
 
 void NvEncoder::FlushEncoder() {
-  if (!m_bMotionEstimationOnly && !m_bOutputInVideoMemory) {
+  if (m_iToSend > 0 && !m_bMotionEstimationOnly && !m_bOutputInVideoMemory) {
     // Incase of error it is possible for buffers still mapped to encoder.
     // flush the encoder queue and then unmapped it if any surface is still
     // mapped
@@ -822,23 +851,20 @@ void NvEncoder::UnregisterInputResources() {
 
 void NvEncoder::WaitForCompletionEvent(int iEvent) {
 #if defined(_WIN32)
-  // Check if we are in async mode. If not, don't wait for event;
-  NV_ENC_CONFIG sEncodeConfig = {0};
-  NV_ENC_INITIALIZE_PARAMS sInitializeParams = {0};
-  sInitializeParams.encodeConfig = &sEncodeConfig;
-  GetInitializeParams(&sInitializeParams);
-
-  if (0U == sInitializeParams.enableEncodeAsync) {
+  if (!m_initializeParams.enableEncodeAsync) {
     return;
   }
-#ifdef DEBUG
-  WaitForSingleObject(m_vpCompletionEvent[iEvent], INFINITE);
-#else
-  // wait for 20s which is infinite on terms of gpu time
-  if (WaitForSingleObject(m_vpCompletionEvent[iEvent], 20000) == WAIT_FAILED) {
-    NVENC_THROW_ERROR("Failed to encode frame", NV_ENC_ERR_GENERIC);
+  // A timeout is not completion. LockBitstream below is blocking and
+  // the input and output slots are still owned by the driver.
+  constexpr DWORD kCompletionDeadlineMs = 3000;
+  const DWORD result = WaitForSingleObject(m_vpCompletionEvent[iEvent],
+                                            kCompletionDeadlineMs);
+  if (result != WAIT_OBJECT_0) {
+    m_completionFailed = true;
+    NVENC_THROW_ERROR((result == WAIT_TIMEOUT ? "NVENC completion timed out"
+                                            : "NVENC completion wait failed"),
+                      NV_ENC_ERR_GENERIC);
   }
-#endif
 #endif
 }
 
@@ -1002,8 +1028,8 @@ int NvEncoder::GetCapabilityValue(GUID guidCodec, NV_ENC_CAPS capsToQuery) {
   }
   NV_ENC_CAPS_PARAM capsParam = {NV_ENC_CAPS_PARAM_VER};
   capsParam.capsToQuery = capsToQuery;
-  int v;
-  m_nvenc.nvEncGetEncodeCaps(m_hEncoder, guidCodec, &capsParam, &v);
+  int v = 0;
+  NVENC_API_CALL(m_nvenc.nvEncGetEncodeCaps(m_hEncoder, guidCodec, &capsParam, &v));
   return v;
 }
 

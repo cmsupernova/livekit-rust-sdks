@@ -63,19 +63,15 @@ std::unique_ptr<VideoEncoder> NvidiaVideoEncoderFactory::Create(
   // Check if the requested format is supported.
   for (const auto& supported_format : supported_formats_) {
     if (format.IsSameCodec(supported_format)) {
-      if (!cu_context_) {
-        auto* context = livekit_ffi::CudaContext::GetInstance();
-        if (!context->Initialize()) {
-          RTC_LOG(LS_ERROR) << "Failed to initialize CUDA context.";
-          return nullptr;
-        }
-        // Do not retain a failed initialization across future Create calls (#1395).
-        cu_context_ = context;
+      auto* cuda = livekit_ffi::CudaContext::GetInstance();
+      if (!cuda->Initialize()) {
+        RTC_LOG(LS_ERROR) << "Failed to initialize CUDA context.";
+        return nullptr;
       }
 
       // No encoder rather than one bound to a null context: the adapter then
       // uses its software fallback.
-      CUcontext context = cu_context_->GetContext();
+      CUcontext context = cuda->GetContext();
       if (!context) {
         RTC_LOG(LS_ERROR) << "CUDA context unavailable; not creating NVENC "
                              "encoder for "

@@ -12,6 +12,7 @@
 
 #include "absl/strings/match.h"
 #include "absl/types/optional.h"
+#include "api/make_ref_counted.h"
 #include "api/video/video_codec_constants.h"
 #include "api/video_codecs/scalability_mode.h"
 #include <common_video/h264/h264_common.h>
@@ -37,7 +38,22 @@ namespace webrtc {
 
 namespace {
 
+// NVENC has already copied and unlocked the bitstream. Transfer those bytes
+// to WebRTC; its callback can keep a reference past the next Encode().
+class NvencPacket : public EncodedImageBufferInterface {
+ public:
+  explicit NvencPacket(std::vector<uint8_t>&& packet) : bytes_(std::move(packet)) {}
+  const uint8_t* data() const override { return bytes_.data(); }
+  size_t size() const override { return bytes_.size(); }
+
+ private:
+  const std::vector<uint8_t> bytes_;
+};
+
 #if defined(_WIN32)
+// A timed-out driver can also block in release. Do not keep opening
+// sessions on that driver (or accumulating abandoned sessions).
+std::atomic<bool> nvenc_wait_failed{false};
 constexpr UINT kNvidiaVendorId = 0x10DE;
 // Shared textures stay open across frames; the capturer's ring is smaller.
 constexpr size_t kOpenedTextureCache = 8;
@@ -221,6 +237,12 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
     return release_ret;
   }
 
+#if defined(_WIN32)
+  if (nvenc_wait_failed.load(std::memory_order_acquire))
+    return WEBRTC_VIDEO_CODEC_ERROR;
+#endif
+  runtime_failed_ = false;
+  busy_since_us_ = 0;
   codec_ = *inst;
 
   // Code expects simulcastStream resolutions to be correct, make sure they are
@@ -230,13 +252,10 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
     codec_.simulcastStream[0].height = codec_.height;
   }
 
-  // Initialize encoded image. Default buffer size: size of unencoded data.
-  const size_t new_capacity =
-      CalcBufferSize(VideoType::kI420, codec_.width, codec_.height);
-  encoded_image_.SetEncodedData(EncodedImageBuffer::Create(new_capacity));
+  // ProcessEncodedFrame hands over an owned packet, not a raw frame buffer.
+  encoded_image_.ClearEncodedData();
   encoded_image_._encodedWidth = codec_.width;
   encoded_image_._encodedHeight = codec_.height;
-  encoded_image_.set_size(0);
 
   configuration_.sending = false;
   configuration_.frame_dropping_on = codec_.GetFrameDropEnabled();
@@ -491,7 +510,8 @@ int32_t NvidiaH264EncoderImpl::RegisterEncodeCompleteCallback(
 
 int32_t NvidiaH264EncoderImpl::Release() {
 #if defined(_WIN32)
-  WithdrawTextureInput();
+  texture_input_.store(false, std::memory_order_relaxed);
+  livekit::d3d_input_withdraw(instance_id_);
 #endif
   if (encoder_) {
     // Drain before teardown. With a non-zero output delay the encoder is
@@ -506,9 +526,24 @@ int32_t NvidiaH264EncoderImpl::Release() {
     } catch (const NVENCException& e) {
       RTC_LOG(LS_WARNING) << "NvEncoder flush on release failed " << e.what();
     }
-    encoder_->DestroyEncoder();
-    encoder_ = nullptr;
+#if defined(_WIN32)
+    if (encoder_->CompletionFailed()) {
+      // No completion, no ownership of the mapped texture. As with MFT,
+      // retain this failed session until process exit rather than making
+      // more blocking driver calls from WebRTC's encoder queue.
+      nvenc_wait_failed.store(true, std::memory_order_release);
+      static_cast<void>(encoder_.release());
+      static_cast<void>(d3d_.release());
+      RTC_LOG(LS_ERROR) << "NVENC completion failed; disabled until restart";
+    } else
+#endif
+    {
+      encoder_->DestroyEncoder();
+      encoder_.reset();
+    }
   }
+  encoded_image_.ClearEncodedData();
+  std::vector<uint8_t>().swap(nv12_scratch_);
   pending_frames_.clear();
   livekit::nvenc_note_encoder_released();
   if (cu_scaled_array_) {
@@ -690,6 +725,19 @@ int32_t NvidiaH264EncoderImpl::UploadFrame(const uint8_t* nv12,
 }
 #endif
 
+int32_t NvidiaH264EncoderImpl::RuntimeFailure() {
+  runtime_failed_ = true;
+#if defined(_WIN32)
+  texture_input_.store(false, std::memory_order_relaxed);
+  livekit::d3d_input_withdraw(instance_id_);
+  if (encoder_->CompletionFailed())
+    nvenc_wait_failed.store(true, std::memory_order_release);
+#endif
+  // Only this status requests the existing WebRTC software wrapper.
+  // Forced diagnostic arms have no fallback factory.
+  return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+}
+
 int32_t NvidiaH264EncoderImpl::Encode(
     const VideoFrame& input_frame,
     const std::vector<VideoFrameType>* frame_types) {
@@ -705,9 +753,19 @@ int32_t NvidiaH264EncoderImpl::Encode(
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
 
+  if (runtime_failed_)
+    return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+  // Preserve a request through a pause, a busy texture or a refused submit.
+  if (frame_types && !frame_types->empty() &&
+      frame_types->front() == VideoFrameType::kVideoFrameKey)
+    configuration_.key_frame_request = true;
+  if (!configuration_.sending ||
+      (frame_types && !frame_types->empty() &&
+       frame_types->front() == VideoFrameType::kEmptyFrame))
+    return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+
   const void* nv12_src = nullptr;
   uint32_t nv12_stride = 0;
-  std::vector<uint8_t> nv12_tmp;
 
   auto* vfb = input_frame.video_frame_buffer().get();
   const int w = input_frame.width();
@@ -727,7 +785,11 @@ int32_t NvidiaH264EncoderImpl::Encode(
 
   if (!on_gpu && vfb->type() == VideoFrameBuffer::Type::kNV12) {
     auto nv12_ref = vfb->GetNV12();
-    if (nv12_ref) {
+    // The upload helpers expect contiguous planes with the same pitch.
+    // Other NV12 layouts must take the conversion path below.
+    if (nv12_ref && nv12_ref->StrideUV() == nv12_ref->StrideY() &&
+        nv12_ref->DataUV() == nv12_ref->DataY() +
+            static_cast<size_t>(nv12_ref->StrideY()) * h) {
       nv12_src = nv12_ref->DataY();
       nv12_stride = nv12_ref->StrideY();
     }
@@ -753,6 +815,7 @@ int32_t NvidiaH264EncoderImpl::Encode(
     int chroma_h = (h + 1) / 2;
     int y_size = nv12_line * h;
     int uv_size = nv12_line * chroma_h;
+    auto& nv12_tmp = nv12_scratch_;
     nv12_tmp.resize(y_size + uv_size);
 
     libyuv::CopyPlane(i420->DataY(), i420->StrideY(),
@@ -762,21 +825,6 @@ int32_t NvidiaH264EncoderImpl::Encode(
                           nv12_tmp.data() + y_size, nv12_line,
                           (w + 1) / 2, chroma_h);
     nv12_src = nv12_tmp.data();
-  }
-
-  // Latch the request across an empty frame or a busy shared texture.
-  if (frame_types && !frame_types->empty() &&
-      frame_types->front() == VideoFrameType::kVideoFrameKey)
-    configuration_.key_frame_request = true;
-
-  if (!configuration_.sending) {
-    return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
-  }
-
-  if (frame_types && !frame_types->empty()) {
-    if ((*frame_types)[0] == VideoFrameType::kEmptyFrame) {
-      return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
-    }
   }
 
   livekit::NvencActiveEncode active_encode;
@@ -798,7 +846,7 @@ int32_t NvidiaH264EncoderImpl::Encode(
               : UploadFrame(static_cast<const uint8_t*>(nv12_src), nv12_stride,
                             w, h, target);
       if (copied != WEBRTC_VIDEO_CODEC_OK) {
-        return copied;
+        return copied == WEBRTC_VIDEO_CODEC_NO_OUTPUT ? copied : RuntimeFailure();
       }
     } else
 #endif
@@ -853,11 +901,12 @@ int32_t NvidiaH264EncoderImpl::Encode(
     // packets and the replacement starts with a keyframe and an empty FIFO.
     if (pending_frames_.size() > static_cast<size_t>(output_delay_) + 4) {
       RTC_LOG(LS_ERROR) << "NvEncoder pending metadata invariant violated";
-      return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+      return RuntimeFailure();
     }
 
     std::vector<std::vector<uint8_t>> bit_stream;
     encoder_->EncodeFrame(bit_stream, &pic_params);
+    busy_since_us_ = 0;
     if (force_idr) {
       configuration_.key_frame_request = false;
       if (screen) last_screen_idr_us_ = now_us;
@@ -900,7 +949,6 @@ int32_t NvidiaH264EncoderImpl::Encode(
           encoded_image_._frameType == VideoFrameType::kVideoFrameKey);
     }
   } catch (const NVENCException& e) {
-    RTC_LOG(LS_ERROR) << "Failed EncodeFrame NvEncoder " << e.what();
     // If MapResources or nvEncEncodePicture threw, no packet will ever come
     // back for this frame, and leaving its entry queued pairs every later
     // packet with the previous frame's metadata (after a few throws it also
@@ -910,8 +958,18 @@ int32_t NvidiaH264EncoderImpl::Encode(
         encoder_->GetSubmittedFrameCount() == submitted_before) {
       pending_frames_.pop_back();
       livekit::nvenc_note_pending_depth(pending_frames_.size());
+      if (e.getErrorCode() == NV_ENC_ERR_ENCODER_BUSY) {
+        // Refused pictures never reach the completion watchdog. Tolerate
+        // transient pressure, but not an encoder that refuses every frame.
+        const int64_t now = webrtc::TimeMicros();
+        if (!busy_since_us_)
+          busy_since_us_ = now;
+        if (now - busy_since_us_ < 3000000)
+          return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+      }
     }
-    return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+    RTC_LOG(LS_ERROR) << "NVENC failed; requesting software: " << e.what();
+    return RuntimeFailure();
   }
 
   return WEBRTC_VIDEO_CODEC_OK;
@@ -948,9 +1006,7 @@ int32_t NvidiaH264EncoderImpl::ProcessEncodedFrame(
     }
   }
 
-  encoded_image_.SetEncodedData(
-      EncodedImageBuffer::Create(packet.data(), packet.size()));
-  encoded_image_.set_size(packet.size());
+  encoded_image_.SetEncodedData(make_ref_counted<NvencPacket>(std::move(packet)));
 
   h264_bitstream_parser_.ParseBitstream(encoded_image_);
   encoded_image_.qp_ = h264_bitstream_parser_.GetLastSliceQp().value_or(-1);
@@ -993,6 +1049,8 @@ VideoEncoder::EncoderInfo NvidiaH264EncoderImpl::GetEncoderInfo() const {
 
 void NvidiaH264EncoderImpl::SetRates(
     const RateControlParameters& parameters) {
+  if (runtime_failed_)
+    return;
   if (!encoder_) {
     RTC_LOG(LS_WARNING) << "SetRates() while uninitialized.";
     return;
@@ -1010,6 +1068,7 @@ void NvidiaH264EncoderImpl::SetRates(
   }
 
   if (parameters.bitrate.get_sum_bps() == 0) {
+    busy_since_us_ = 0;
     configuration_.SetStreamState(false);
     return;
   }

@@ -508,7 +508,11 @@ pub mod native {
         /// anything else reads it back to memory once. Consumers copy whatever
         /// the texture holds when they copy, so re-rendering it while a frame
         /// that references it is still in flight shows the newer picture. The
-        /// buffer holds its own COM reference, so the allocation outlives the
+        /// optional producer lease (private data GUID
+        /// 33ad49d6-d023-49be-a961-349bc3fa6a87) prevents that reuse: initialize
+        /// a u32 to zero on the original texture, wrap on the producer thread,
+        /// and skip the slot while nonzero. The final buffer release clears it.
+        /// The buffer holds its own COM reference, so the allocation outlives the
         /// producer's ring while frames are in flight; the final release can run
         /// on a WebRTC thread, so the producer's device must not be created with
         /// `D3D11_CREATE_DEVICE_SINGLETHREADED`. `texture_id` must be unique per

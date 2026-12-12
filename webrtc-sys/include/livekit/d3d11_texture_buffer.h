@@ -43,7 +43,9 @@ class D3D11TextureBuffer : public webrtc::VideoFrameBuffer {
                      uint64_t texture_id,
                      uint64_t adapter_luid,
                      int width,
-                     int height);
+                     int height,
+                     bool leased);
+  ~D3D11TextureBuffer() override;
 
   // The buffer as a D3D11TextureBuffer, or nullptr for any other kind.
   static D3D11TextureBuffer* From(webrtc::VideoFrameBuffer* buffer);
@@ -83,6 +85,7 @@ class D3D11TextureBuffer : public webrtc::VideoFrameBuffer {
   const uint64_t adapter_luid_;
   const int width_;
   const int height_;
+  const bool leased_;
   std::mutex readback_mutex_;
   webrtc::scoped_refptr<webrtc::VideoFrameBuffer> readback_;
 };

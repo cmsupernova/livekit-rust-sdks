@@ -729,6 +729,8 @@ void MftH264EncoderImpl::UpdateRate(uint32_t target_bps, uint32_t framerate) {
   const uint32_t mft_bps = MftBitrateFor(target_bps, framerate);
   if (!RateMoved(applied_bps_, mft_bps))
     return;
+  // A new request supersedes any delayed check of the previous request.
+  rate_recheck_ = 0;
   target_bps_ = target_bps;
 
   // A cap sized for the ceiling only has to move when the target climbs past
@@ -787,11 +789,12 @@ void MftH264EncoderImpl::UpdateRate(uint32_t target_bps, uint32_t framerate) {
 void MftH264EncoderImpl::RecheckRate() {
   if (rate_recheck_ == 0 || --rate_recheck_ != 0 || !codec_api_)
     return;
-  const uint32_t asked =
-      livekit::mft_diag().rate_asked.load(std::memory_order_relaxed);
+  // The diagnostics are shared across encoders. Verify this instance's rate.
+  const uint32_t asked = applied_bps_;
   uint32_t reported = 0;
-  if (ReadRate(asked, &reported) >= 0)
-    RateConfirmed(asked, true);
+  const int read = ReadRate(asked, &reported);
+  if (read >= 0)
+    RateConfirmed(asked, read > 0);
   else
     RateStuck(static_cast<uint32_t>(E_FAIL));
 }

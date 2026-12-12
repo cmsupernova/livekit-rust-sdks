@@ -9,7 +9,7 @@
 #include <dlfcn.h>
 #endif
 
-#include <iostream>
+#include <mutex>
 
 #if defined(WIN32)
 static const char CUDA_DYNAMIC_LIBRARY[] = "nvcuda.dll";
@@ -35,6 +35,9 @@ namespace livekit_ffi {
   } while (0)
 
 static void* s_module_ptr = nullptr;
+// Both factories share the driver module and device context. Lock only
+// lifecycle operations; an Encode/Decode never holds this lock.
+static std::mutex context_mutex;
 static const int kRequiredDriverVersion = 11000;
 
 static bool load_cuda_modules() {
@@ -100,11 +103,21 @@ CudaContext* CudaContext::GetInstance() {
 }
 
 bool CudaContext::IsAvailable() {
+  std::lock_guard<std::mutex> lock(context_mutex);
   return load_cuda_modules() && check_cuda_device();
 }
 
+bool CudaContext::IsInitialized() const {
+  std::lock_guard<std::mutex> lock(context_mutex);
+  return cu_context_ != nullptr;
+}
+
 bool CudaContext::Initialize() {
-  // Initialize CUDA context
+  std::lock_guard<std::mutex> lock(context_mutex);
+  // Only cache success; a failed probe must not poison the next factory.
+  // Each caller binds the shared context to its own thread in GetContext().
+  if (cu_context_)
+    return true;
 
   bool success = load_cuda_modules();
   if (!success) {
@@ -168,7 +181,9 @@ bool CudaContext::Initialize() {
 }
 
 CUcontext CudaContext::GetContext() const {
-  RTC_DCHECK(cu_context_ != nullptr);
+  std::lock_guard<std::mutex> lock(context_mutex);
+  if (!cu_context_)
+    return nullptr;
   // Ensure the context is current. Failure returns nullptr and callers skip
   // the NVIDIA path: the bare `throw;` that was here had no active exception
   // to rethrow, which is std::terminate and kills the process with no crash
@@ -193,6 +208,7 @@ CUcontext CudaContext::GetContext() const {
 }
 
 void CudaContext::Shutdown() {
+  std::lock_guard<std::mutex> lock(context_mutex);
   // Shutdown CUDA context
   if (cu_context_) {
     cuCtxDestroy(cu_context_);

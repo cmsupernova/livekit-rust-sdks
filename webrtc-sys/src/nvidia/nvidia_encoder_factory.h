@@ -34,7 +34,6 @@ class NvidiaVideoEncoderFactory : public VideoEncoderFactory {
 
  private:
   std::vector<SdpVideoFormat> supported_formats_;
-  livekit_ffi::CudaContext* cu_context_ = nullptr;
 };
 
 }  // namespace webrtc

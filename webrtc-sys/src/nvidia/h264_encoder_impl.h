@@ -33,6 +33,8 @@
 namespace webrtc {
 
 class NvidiaH264EncoderImpl : public VideoEncoder {
+  friend struct NvencTestPeer;
+
  public:
   struct LayerConfig {
     int simulcast_idx = 0;
@@ -100,6 +102,7 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
   // Creates encoder_ on D3D11 (d3d_) or CUDA, configures it from codec_ and
   // configuration_, and initializes it. On failure encoder_ is null.
   bool StartEncoder(bool d3d11);
+  int32_t RuntimeFailure();
   void ConfigureEncodeParams();
 
 #if defined(_WIN32)
@@ -145,6 +148,9 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
   EncodedImageCallback* encoded_image_callback_ = nullptr;
 
   std::unique_ptr<NvEncoder> encoder_;
+  bool runtime_failed_ = false;
+  int64_t busy_since_us_ = 0;
+  std::vector<uint8_t> nv12_scratch_;
   // Strictly ordered, strictly bounded: one entry per submitted frame, popped
   // in the same order NVENC returns bitstreams.
   std::deque<PendingFrame> pending_frames_;

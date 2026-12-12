@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -89,7 +90,13 @@ struct NvEncInputFrame {
 /**
  * @brief Shared base class for different encoder interfaces.
  */
+namespace webrtc {
+struct NvencTestPeer;
+}
+
 class NvEncoder {
+  friend struct webrtc::NvencTestPeer;
+
  public:
   /**
    *  @brief This function is used to initialize the encoder session.
@@ -140,6 +147,7 @@ class NvEncoder {
   /// never reached NVENC apart from one where only the bitstream read failed
   /// and the packet is still owed.
   int32_t GetSubmittedFrameCount() const { return m_iToSend; }
+  bool CompletionFailed() const { return m_completionFailed; }
 
   /**
    *  @brief  This function to flush the encoder queue.
@@ -512,5 +520,11 @@ class NvEncoder {
   std::vector<NV_ENC_OUTPUT_PTR> m_vMVDataOutputBuffer;
   uint32_t m_nMaxEncodeWidth = 0;
   uint32_t m_nMaxEncodeHeight = 0;
-  void* m_hModule = nullptr;
+  bool m_completionFailed = false;
+  bool m_flushAttempted = false;
+  // The base constructor itself can throw after loading the driver.
+  struct ModuleCloser {
+    void operator()(void* module) const noexcept;
+  };
+  std::unique_ptr<void, ModuleCloser> m_hModule;
 };

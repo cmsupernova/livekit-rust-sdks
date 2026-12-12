@@ -11,6 +11,28 @@
 
 #include "NvEncoderCuda.h"
 
+namespace {
+// CUDA_DRVAPI_CALL throws. A failed allocation/upload must not leave
+// this shared context on the calling WebRTC thread's context stack.
+class ScopedCurrent {
+ public:
+  explicit ScopedCurrent(CUcontext ctx) {
+    CUDA_DRVAPI_CALL(cuCtxPushCurrent(ctx));
+  }
+  ~ScopedCurrent() {
+    if (active_) cuCtxPopCurrent(nullptr);
+  }
+  ScopedCurrent(const ScopedCurrent&) = delete;
+  ScopedCurrent& operator=(const ScopedCurrent&) = delete;
+  void Pop() {
+    active_ = false;
+    CUDA_DRVAPI_CALL(cuCtxPopCurrent(nullptr));
+  }
+ private:
+  bool active_ = true;
+};
+}  // namespace
+
 NvEncoderCuda::NvEncoderCuda(CUcontext cuContext,
                              uint32_t nWidth,
                              uint32_t nHeight,
@@ -55,8 +77,7 @@ void NvEncoderCuda::AllocateInputBuffers(int32_t numInputBuffers) {
   int numCount = m_bMotionEstimationOnly ? 2 : 1;
 
   for (int count = 0; count < numCount; count++) {
-    CUDA_DRVAPI_CALL(cuCtxPushCurrent(m_cuContext));
-    std::vector<void*> inputFrames;
+    ScopedCurrent current(m_cuContext);
     for (int i = 0; i < numInputBuffers; i++) {
       CUdeviceptr pDeviceFrame;
       uint32_t chromaHeight =
@@ -69,14 +90,19 @@ void NvEncoderCuda::AllocateInputBuffers(int32_t numInputBuffers) {
           (CUdeviceptr*)&pDeviceFrame, &m_cudaPitch,
           GetWidthInBytes(GetPixelFormat(), GetMaxEncodeWidth()),
           GetMaxEncodeHeight() + chromaHeight, 16));
-      inputFrames.push_back((void*)pDeviceFrame);
+      // Transfer each allocation as it succeeds. Registered frames are
+      // owned by ReleaseCudaResources even if the next allocation fails.
+      try {
+        RegisterInputResources(
+            {reinterpret_cast<void*>(pDeviceFrame)}, NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+            GetMaxEncodeWidth(), GetMaxEncodeHeight(), (int)m_cudaPitch,
+            GetPixelFormat(), count == 1);
+      } catch (...) {
+        cuMemFree(pDeviceFrame);
+        throw;
+      }
     }
-    CUDA_DRVAPI_CALL(cuCtxPopCurrent(NULL));
-
-    RegisterInputResources(
-        inputFrames, NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
-        GetMaxEncodeWidth(), GetMaxEncodeHeight(), (int)m_cudaPitch,
-        GetPixelFormat(), (count == 1) ? true : false);
+    current.Pop();
   }
 }
 
@@ -101,7 +127,8 @@ void NvEncoderCuda::ReleaseCudaResources() {
 
   UnregisterInputResources();
 
-  cuCtxPushCurrent(m_cuContext);
+  if (cuCtxPushCurrent(m_cuContext) != CUDA_SUCCESS)
+    return;
 
   for (uint32_t i = 0; i < m_vInputFrames.size(); ++i) {
     if (m_vInputFrames[i].inputPtr) {
@@ -140,7 +167,7 @@ void NvEncoderCuda::CopyToDeviceFrame(CUcontext device,
                       NV_ENC_ERR_INVALID_PARAM);
   }
 
-  CUDA_DRVAPI_CALL(cuCtxPushCurrent(device));
+  ScopedCurrent current(device);
 
   uint32_t srcPitch =
       nSrcPitch ? nSrcPitch : NvEncoder::GetWidthInBytes(pixelFormat, width);
@@ -194,7 +221,7 @@ void NvEncoderCuda::CopyToDeviceFrame(CUcontext device,
       }
     }
   }
-  CUDA_DRVAPI_CALL(cuCtxPopCurrent(NULL));
+  current.Pop();
 }
 
 void NvEncoderCuda::CopyToDeviceFrame(CUcontext device,
@@ -216,7 +243,7 @@ void NvEncoderCuda::CopyToDeviceFrame(CUcontext device,
                       NV_ENC_ERR_INVALID_PARAM);
   }
 
-  CUDA_DRVAPI_CALL(cuCtxPushCurrent(device));
+  ScopedCurrent current(device);
 
   uint32_t srcPitch =
       nSrcPitch ? nSrcPitch : NvEncoder::GetWidthInBytes(pixelFormat, width);
@@ -267,5 +294,5 @@ void NvEncoderCuda::CopyToDeviceFrame(CUcontext device,
       }
     }
   }
-  CUDA_DRVAPI_CALL(cuCtxPopCurrent(NULL));
+  current.Pop();
 }

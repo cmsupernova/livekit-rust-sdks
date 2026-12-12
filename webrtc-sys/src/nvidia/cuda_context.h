@@ -14,7 +14,7 @@ class CudaContext {
 
   static CudaContext* GetInstance();
   bool Initialize();
-  bool IsInitialized() const { return cu_context_ != nullptr; }
+  bool IsInitialized() const;
   CUcontext GetContext() const;
 
   void Shutdown();
