@@ -1,8 +1,10 @@
 # Native Opus loss concealment trial
 
-Build `webrtc-sys` with `deep-plc` on desktop. Set `LK_OPUS_DEEP_PLC=1` before
-starting the process to enable the trial. Every other value selects WebRTC's
-built-in decoder factory. Browser and mobile calls use separate stacks.
+Build `webrtc-sys` with `deep-plc` on desktop. Call
+`webrtc_sys::set_opus_deep_plc(enabled)` before connecting a new voice
+session. The setting is process-wide and defaults to false. A reused factory
+reads the current value for each new receiver. Existing decoders stay intact.
+Browser and mobile calls use separate stacks.
 
 The trial applies to negotiated mono Opus at 48 kHz. WebRTC still handles
 packet inspection, FEC and frame scheduling. NetEq calls the private Opus
@@ -19,7 +21,7 @@ including internal tables. Check the resulting archive with nm or dumpbin
 for unprefixed codec symbols before linking it alongside libwebrtc.
 
 Run `cargo test -p webrtc-sys --features deep-plc-selftest --test deep_plc -- --nocapture`
-with the trial both enabled and unset. For local speech, set `LK_PLC_TEST_PCM`
+to test consecutive calls with the setting off, on and off again. For local speech, set `LK_PLC_TEST_PCM`
 to at least two seconds of 48 kHz mono signed 16-bit little-endian speech
 and add `--include-ignored` after `--`. The test encodes locally, drops 20 ms
 and 40 ms spans in NetEq and compares decoder complexity 0 and 5. A difference

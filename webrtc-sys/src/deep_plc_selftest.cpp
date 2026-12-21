@@ -5,8 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
-#include <cstdlib>
-#include <string>
 #include <memory>
 #include <vector>
 
@@ -99,15 +97,16 @@ extern "C" int lk_deep_plc_selftest(const int16_t* input, size_t count) {
                     neural.pcm.begin() + start)) changed_loss = true;
   }
   if (!changed_loss) return 9;
-  Run production;
-  if (!Replay(env, CreateVoiceDecoderFactory(), packets, production)) return 20;
-  if (const char* opt = std::getenv("LK_OPUS_DEEP_PLC"); opt && std::string(opt) == "1") {
-    if (production.pcm != neural.pcm) return 21;
-  } else {
-    Run builtin;
-    if (!Replay(env, webrtc::CreateBuiltinAudioDecoderFactory(), packets, builtin) ||
-        production.pcm != builtin.pcm) return 22;
-  }
+  // Production reuses the peer connection factory across consecutive calls.
+  const auto production = CreateVoiceDecoderFactory();
+  Run before, enabled, after, builtin;
+  if (!Replay(env, webrtc::CreateBuiltinAudioDecoderFactory(), packets, builtin) ||
+      !Replay(env, production, packets, before) || before.pcm != builtin.pcm) return 20;
+  lk_set_opus_deep_plc(true);
+  const bool ok = Replay(env, production, packets, enabled);
+  lk_set_opus_deep_plc(false);
+  if (!ok || enabled.pcm != neural.pcm) return 21;
+  if (!Replay(env, production, packets, after) || after.pcm != builtin.pcm) return 22;
   std::fprintf(stderr, "Deep PLC: %zu packets, %i codec PLC blocks, first difference at %zu samples\n",
                packets.size(), neural.plc_blocks,
                static_cast<size_t>(std::mismatch(neural.pcm.begin(), neural.pcm.end(),

@@ -43,6 +43,21 @@ pub mod video_track;
 pub mod webrtc;
 pub mod yuv_helper;
 
+/// Select Deep PLC for newly created native mono Opus receivers in this
+/// process. Defaults to false. Set before connecting the next voice room.
+/// Existing receivers retain their decoder state.
+#[cfg(all(
+    feature = "deep-plc",
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
+pub fn set_opus_deep_plc(enabled: bool) {
+    unsafe extern "C" {
+        fn lk_set_opus_deep_plc(enabled: bool);
+    }
+    // SAFETY: The C++ setter only updates a process-wide atomic boolean.
+    unsafe { lk_set_opus_deep_plc(enabled) }
+}
+
 pub const MEDIA_TYPE_VIDEO: &str = "video";
 pub const MEDIA_TYPE_AUDIO: &str = "audio";
 pub const MEDIA_TYPE_DATA: &str = "data";

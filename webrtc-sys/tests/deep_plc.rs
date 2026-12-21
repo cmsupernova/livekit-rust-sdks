@@ -3,13 +3,18 @@
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 
-use webrtc_sys as _;
+use std::sync::Mutex;
+
+// Both replays exercise the process-wide receiver setting.
+static TRIAL: Mutex<()> = Mutex::new(());
 
 unsafe extern "C" {
     fn lk_deep_plc_selftest(input: *const i16, count: usize) -> i32;
 }
 
 fn replay(input: &[i16]) {
+    let _guard = TRIAL.lock().unwrap();
+    webrtc_sys::set_opus_deep_plc(false);
     // SAFETY: The synchronous C++ harness only reads this slice during the call.
     let status = unsafe { lk_deep_plc_selftest(input.as_ptr(), input.len()) };
     assert_eq!(status, 0, "failed checkpoint in deep_plc_selftest.cpp");

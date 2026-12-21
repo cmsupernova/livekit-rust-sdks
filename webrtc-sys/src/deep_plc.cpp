@@ -1,8 +1,8 @@
 #include "livekit/deep_plc.h"
 
+#include <atomic>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
+#include <optional>
 #include <memory>
 #include <utility>
 
@@ -19,6 +19,9 @@ namespace livekit_ffi {
 namespace {
 using webrtc::AudioDecoder;
 using DecoderPtr = std::unique_ptr<OpusDecoder, decltype(&opus_decoder_destroy)>;
+// LiveKit can reuse the factory across calls. Sample the setting when a
+// receiver is created and keep its decoder and history for its lifetime.
+std::atomic<bool> deep_plc_enabled{false};
 constexpr int kRate = 48000;
 constexpr int kTenMs = kRate / 100;
 constexpr int kMaxSamples = 12 * kTenMs;
@@ -109,7 +112,8 @@ class VoiceDecoder final : public AudioDecoder {
 
 class VoiceDecoderFactory : public webrtc::AudioDecoderFactory {
  public:
-  explicit VoiceDecoderFactory(int complexity) : complexity_(complexity) {}
+  explicit VoiceDecoderFactory(std::optional<int> test_complexity = std::nullopt)
+      : test_complexity_(test_complexity) {}
 
   std::vector<webrtc::AudioCodecSpec> GetSupportedDecoders() override {
     return builtin_->GetSupportedDecoders();
@@ -122,6 +126,9 @@ class VoiceDecoderFactory : public webrtc::AudioDecoderFactory {
       const webrtc::Environment& env, const webrtc::SdpAudioFormat& format,
       std::optional<webrtc::AudioCodecPairId> pair) override {
     auto builtin = builtin_->Create(env, format, pair);
+    if (!test_complexity_ && !deep_plc_enabled.load(std::memory_order_relaxed)) {
+      return builtin;
+    }
     // SDP opus/48000/2 often negotiates mono. Check the actual decoder.
     if (!builtin || !absl::EqualsIgnoreCase(format.name, "opus") ||
         builtin->Channels() != 1 || builtin->SampleRateHz() != kRate) {
@@ -130,25 +137,25 @@ class VoiceDecoderFactory : public webrtc::AudioDecoderFactory {
     int error = OPUS_OK;
     DecoderPtr decoder(opus_decoder_create(kRate, 1, &error), opus_decoder_destroy);
     if (!decoder || error != OPUS_OK ||
-        opus_decoder_ctl(decoder.get(), OPUS_SET_COMPLEXITY(complexity_)) != OPUS_OK) {
+        opus_decoder_ctl(decoder.get(), OPUS_SET_COMPLEXITY(test_complexity_.value_or(5))) != OPUS_OK) {
       return builtin;
     }
     return std::make_unique<VoiceDecoder>(std::move(builtin), std::move(decoder));
   }
 
  private:
-  const int complexity_;
+  const std::optional<int> test_complexity_;
   const webrtc::scoped_refptr<webrtc::AudioDecoderFactory> builtin_ =
       webrtc::CreateBuiltinAudioDecoderFactory();
 };
 }  // namespace
 
+extern "C" void lk_set_opus_deep_plc(bool enabled) {
+  deep_plc_enabled.store(enabled, std::memory_order_relaxed);
+}
+
 webrtc::scoped_refptr<webrtc::AudioDecoderFactory> CreateVoiceDecoderFactory() {
-  const char* opt = std::getenv("LK_OPUS_DEEP_PLC");
-  if (opt && std::strcmp(opt, "1") == 0) {
-    return webrtc::make_ref_counted<VoiceDecoderFactory>(5);
-  }
-  return webrtc::CreateBuiltinAudioDecoderFactory();
+  return webrtc::make_ref_counted<VoiceDecoderFactory>();
 }
 
 #ifdef LK_DEEP_PLC_SELFTEST

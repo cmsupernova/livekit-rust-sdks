@@ -4,7 +4,8 @@
 
 namespace livekit_ffi {
 
-// Only the native desktop receive trial uses the private decoder.
+// Affects new receivers only. Existing decoders stay intact.
+extern "C" void lk_set_opus_deep_plc(bool enabled);
 webrtc::scoped_refptr<webrtc::AudioDecoderFactory> CreateVoiceDecoderFactory();
 
 #ifdef LK_DEEP_PLC_SELFTEST
