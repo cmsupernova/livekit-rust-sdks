@@ -2,6 +2,7 @@
 
 #include <memory>
 
+#include "../screen_h264.h"
 #include "cuda_context.h"
 #include "h264_encoder_impl.h"
 #include "h265_encoder_impl.h"
@@ -13,15 +14,9 @@ NvidiaVideoEncoderFactory::NvidiaVideoEncoderFactory() {
   // Constrained Baseline, Level 5.2: max 4096x2304@30fps / 2560x1440@60fps / 240 Mbps.
   // Needed because Rift's Forge tier allows up to 2560x1440 screenshare and 1920x1080
   // camera, which would otherwise be rejected by the Level 3.1 cap in `42e01f`.
-  // NvidiaH264EncoderImpl takes only the profile from the negotiated
-  // profile-level-id; NVENC autoselects the level from the actual resolution,
-  // frame rate and bitrate.
-  std::map<std::string, std::string> baselineParameters = {
-      {"profile-level-id", "42e034"},
-      {"level-asymmetry-allowed", "1"},
-      {"packetization-mode", "1"},
-  };
-  supported_formats_.push_back(SdpVideoFormat("H264", baselineParameters));
+  // NVENC autoselects the level from the resolution, frame rate and bitrate.
+  supported_formats_.push_back(livekit::ScreenH264Format(false));
+  supported_formats_.push_back(livekit::ScreenH264Format(true));
 
 #if !defined(WEBRTC_WIN)
   // Advertise HEVC/H265 with default parameters.
@@ -34,20 +29,15 @@ NvidiaVideoEncoderFactory::NvidiaVideoEncoderFactory() {
   // Some stacks use 'HEVC' name.
   supported_formats_.push_back(SdpVideoFormat("HEVC"));
 #endif
-
-  /*std::map<std::string, std::string> highParameters = {
-      {"profile-level-id", "4d0032"},
-      {"level-asymmetry-allowed", "1"},
-      {"packetization-mode", "1"},
-  };
-
-  supported_formats_.push_back(SdpVideoFormat("H264", highParameters));
-  */
 }
 
 NvidiaVideoEncoderFactory::~NvidiaVideoEncoderFactory() {}
 
 bool NvidiaVideoEncoderFactory::IsSupported() {
+#if defined(_WIN32)
+  if (livekit::nvenc_wait_failed.load(std::memory_order_acquire))
+    return false;
+#endif
   if (!livekit_ffi::CudaContext::IsAvailable()) {
     RTC_LOG(LS_WARNING) << "Cuda Context is not available.";
     return false;
@@ -60,6 +50,12 @@ bool NvidiaVideoEncoderFactory::IsSupported() {
 std::unique_ptr<VideoEncoder> NvidiaVideoEncoderFactory::Create(
     const Environment& env,
     const SdpVideoFormat& format) {
+#if defined(_WIN32)
+  if (livekit::nvenc_wait_failed.load(std::memory_order_acquire))
+    return nullptr;
+#endif
+  if (livekit::IsScreenConstrainedHigh(format) && !livekit::ScreenHighEnabled())
+    return nullptr;
   // Check if the requested format is supported.
   for (const auto& supported_format : supported_formats_) {
     if (format.IsSameCodec(supported_format)) {
@@ -69,8 +65,7 @@ std::unique_ptr<VideoEncoder> NvidiaVideoEncoderFactory::Create(
         return nullptr;
       }
 
-      // No encoder rather than one bound to a null context: the adapter then
-      // uses its software fallback.
+      // Skip this candidate rather than constructing it with a null context.
       CUcontext context = cuda->GetContext();
       if (!context) {
         RTC_LOG(LS_ERROR) << "CUDA context unavailable; not creating NVENC "

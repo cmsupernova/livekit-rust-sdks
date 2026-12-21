@@ -19,6 +19,7 @@ class D3D11TextureBuffer;
 #include <atomic>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -32,9 +33,11 @@ class D3D11TextureBuffer;
 
 namespace webrtc {
 
+class MftInputPool;
+
 class MftH264EncoderImpl : public VideoEncoder {
  public:
-  explicit MftH264EncoderImpl(const Environment& env);
+  explicit MftH264EncoderImpl(const Environment& env, uint8_t high_level = 0);
   ~MftH264EncoderImpl() override;
 
   int32_t InitEncode(const VideoCodec* codec_settings,
@@ -101,6 +104,9 @@ class MftH264EncoderImpl : public VideoEncoder {
   // system memory.
   struct D3DInput;
   std::unique_ptr<D3DInput> d3d_;
+  std::unique_ptr<MftInputPool> input_pool_;
+  uint32_t experiments_ = 0;
+  bool TextureVendorAllowed(UINT vendor_id) const;
   // The active candidate's adapter, 0 if unknown. MFTEnumEx activates often
   // carry no MFT_ENUM_ADAPTER_LUID, so only a filtered enumeration knows it.
   uint64_t adapter_luid_ = 0;
@@ -118,7 +124,7 @@ class MftH264EncoderImpl : public VideoEncoder {
                       const std::vector<VideoFrameType>* frame_types);
   int32_t RetryInMemory();
   int32_t InitEncodeClassic(const VideoCodec* inst);
-  // The offered adapter is allowed (AMD, not failed earlier this session).
+  // The offered adapter is allowed and has not failed earlier this session.
   bool TextureInputAllowed(uint64_t luid);
   bool EnableD3DInput();
   int32_t AllocateTextureSample(Microsoft::WRL::ComPtr<IMFSample>* sample,
@@ -149,6 +155,9 @@ class MftH264EncoderImpl : public VideoEncoder {
                   uint8_t* nv12_data, int nv12_stride);
 
   Environment env_;
+  // Zero means Constrained Baseline; otherwise the negotiated Constrained
+  // High level. This must survive both rate rebuilds and in-memory retry.
+  const uint8_t high_level_;
   VideoCodec codec_;
   EncodedImageCallback* callback_ = nullptr;
   EncodedImage encoded_image_;
@@ -230,6 +239,7 @@ class MftH264EncoderImpl : public VideoEncoder {
   // of calling into them: they sit on a hung or removed GPU.
   bool abandon_on_release_ = false;
   MftProgressWatchdog progress_;
+  mutable std::mutex name_mutex_;
   std::string encoder_name_ = "Windows MFT H264 Encoder";
   DWORD input_stream_id_ = 0;
   DWORD output_stream_id_ = 0;

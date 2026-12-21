@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 
 #include "h264_encoder_impl.h"
+#include "../screen_h264.h"
 #include "rtc_base/logging.h"
 
 #if defined(WIN32)
@@ -24,15 +25,7 @@ VAAPIVideoEncoderFactory::VAAPIVideoEncoderFactory() {
       {"packetization-mode", "1"},
   };
   supported_formats_.push_back(SdpVideoFormat("H264", baselineParameters));
-  /*
-  std::map<std::string, std::string> highParameters = {
-      {"profile-level-id", "4d0032"},
-      {"level-asymmetry-allowed", "1"},
-      {"packetization-mode", "1"},
-  };
-
-  supported_formats_.push_back(SdpVideoFormat("H264", highParameters));
-  */
+  supported_formats_.push_back(livekit::ScreenH264Format(true));
 }
 
 VAAPIVideoEncoderFactory::~VAAPIVideoEncoderFactory() {}
@@ -71,6 +64,8 @@ bool VAAPIVideoEncoderFactory::IsSupported() {
 std::unique_ptr<VideoEncoder> VAAPIVideoEncoderFactory::Create(
     const Environment& env,
     const SdpVideoFormat& format) {
+  if (livekit::IsScreenConstrainedHigh(format) && !livekit::ScreenHighEnabled())
+    return nullptr;
   // Check if the requested format is supported.
   for (const auto& supported_format : supported_formats_) {
     if (format.IsSameCodec(supported_format)) {

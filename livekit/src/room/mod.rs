@@ -67,6 +67,7 @@ pub mod id;
 pub mod options;
 pub mod participant;
 pub mod publication;
+mod screen_demand;
 pub mod track;
 pub(crate) mod utils;
 
@@ -381,6 +382,9 @@ pub struct RoomOptions {
     pub auto_subscribe: bool,
     pub adaptive_stream: bool,
     pub dynacast: bool,
+    /// With `dynacast`, apply SFU quality demand to local screenshare
+    /// video senders. Does not mute tracks or affect screen audio.
+    pub screen_demand_control: bool,
     // TODO: link to encryption docs in deprecation notice once available
     #[deprecated(note = "Use `encryption` field instead")]
     pub e2ee: Option<E2eeOptions>,
@@ -409,6 +413,7 @@ impl Default for RoomOptions {
             auto_subscribe: true,
             adaptive_stream: false,
             dynacast: false,
+            screen_demand_control: false,
             e2ee: None,
             encryption: None,
 
@@ -478,6 +483,7 @@ pub(crate) struct RoomSession {
     options: RoomOptions,
     active_speakers: RwLock<Vec<Participant>>,
     local_participant: LocalParticipant,
+    screen_demand: Option<Arc<screen_demand::ScreenDemand>>,
     remote_participants: RwLock<HashMap<ParticipantIdentity, RemoteParticipant>>,
     e2ee_manager: E2eeManager,
     incoming_stream_manager: IncomingStreamManager,
@@ -527,6 +533,7 @@ impl Room {
         signal_options.adaptive_stream = options.adaptive_stream;
         signal_options.single_peer_connection = options.single_peer_connection;
         signal_options.connect_timeout = options.connect_timeout;
+        let screen_demand_control = options.dynacast && options.screen_demand_control;
         let (rtc_engine, join_response, engine_events) = RtcEngine::connect(
             url,
             token,
@@ -535,6 +542,7 @@ impl Room {
                 signal_options,
                 join_retries: options.join_retries,
                 single_peer_connection: options.single_peer_connection,
+                screen_demand_control,
                 publisher_bitrate: options.publisher_bitrate,
             },
             Some(e2ee_manager.clone()),
@@ -691,6 +699,7 @@ impl Room {
             options: options.clone(),
             rtc_engine: rtc_engine.clone(),
             local_participant,
+            screen_demand: screen_demand_control.then(Default::default),
             dispatcher: dispatcher.clone(),
             e2ee_manager: e2ee_manager.clone(),
             incoming_stream_manager,
@@ -851,6 +860,15 @@ impl Room {
 
     pub fn connection_state(&self) -> ConnectionState {
         self.inner.info.read().state
+    }
+
+    /// True only while all local screenshare video senders are paused by
+    /// confirmed SFU demand. Keep polling while skipping capture; audio
+    /// should continue independently. Unknown demand always returns false.
+    pub fn screen_video_paused(&self) -> bool {
+        self.inner.screen_demand.as_ref().is_some_and(|control| {
+            self.connection_state() == ConnectionState::Connected && control.paused()
+        })
     }
 
     /// Returns whether the room is currently using single peer connection signaling.
@@ -1024,6 +1042,16 @@ impl RoomSession {
             }
             EngineEvent::LocalTrackSubscribed { track_sid } => {
                 self.handle_track_subscribed(track_sid)
+            }
+            EngineEvent::SubscribedQualityUpdate(update) => {
+                if let Some(control) = &self.screen_demand {
+                    control.update(update);
+                }
+            }
+            EngineEvent::PublisherNegotiated => {
+                if let Some(control) = &self.screen_demand {
+                    control.negotiated();
+                }
             }
             EngineEvent::DataStreamHeader { header, participant_identity, encryption_type } => {
                 self.handle_data_stream_header(header, participant_identity, encryption_type);
@@ -1311,11 +1339,14 @@ impl RoomSession {
     /// Handle the first time a participant subscribes to a track
     /// Pass this event forward
     fn handle_track_subscribed(&self, track_sid: String) {
-        let publications = self.local_participant.track_publications().clone();
-        let publication = publications.get(&track_sid.to_owned().try_into().unwrap());
-        if let Some(publication) = publication {
-            self.dispatcher
-                .dispatch(&RoomEvent::LocalTrackSubscribed { track: publication.track().unwrap() });
+        let Ok(sid) = TrackSid::try_from(track_sid) else { return };
+        if let Some(control) = &self.screen_demand {
+            control.subscribed(&sid);
+        }
+        if let Some(track) =
+            self.local_participant.get_track_publication(&sid).and_then(|p| p.track())
+        {
+            self.dispatcher.dispatch(&RoomEvent::LocalTrackSubscribed { track });
         }
     }
 
@@ -1487,6 +1518,9 @@ impl RoomSession {
     }
 
     fn handle_room_moved(self: &Arc<Self>, moved: proto::RoomMovedResponse) {
+        if let Some(control) = &self.screen_demand {
+            control.reset(false);
+        }
         self.handle_refresh_token(self.rtc_engine.session().signal_client().url(), moved.token);
         if let Some(local_participant) = moved.participant {
             self.local_participant.update_info(local_participant);
@@ -1503,6 +1537,9 @@ impl RoomSession {
     }
 
     fn handle_resuming(self: &Arc<Self>, tx: oneshot::Sender<()>) {
+        if let Some(control) = &self.screen_demand {
+            control.reset(true);
+        }
         if self.update_connection_state(ConnectionState::Reconnecting) {
             self.dispatcher.dispatch(&RoomEvent::Reconnecting);
         }
@@ -1527,6 +1564,9 @@ impl RoomSession {
         _reconnect_repsonse: proto::ReconnectResponse,
         tx: oneshot::Sender<()>,
     ) {
+        if let Some(control) = &self.screen_demand {
+            control.reset(false);
+        }
         livekit_runtime::spawn({
             let session = self.clone();
             async move {
@@ -1540,6 +1580,9 @@ impl RoomSession {
     }
 
     fn handle_restarting(self: &Arc<Self>, tx: oneshot::Sender<()>) {
+        if let Some(control) = &self.screen_demand {
+            control.retire();
+        }
         // Remove existing participants/subscriptions on full reconnect
         let participants = self.remote_participants.read().clone();
         for (_, participant) in participants.iter() {
@@ -1554,6 +1597,9 @@ impl RoomSession {
     }
 
     fn handle_restarted(self: &Arc<Self>, tx: oneshot::Sender<()>) {
+        if let Some(control) = &self.screen_demand {
+            control.reset(false);
+        }
         let _ = tx.send(());
 
         // Ensure the SFU knows about existing data track publications.
@@ -1619,6 +1665,10 @@ impl RoomSession {
         join_response: proto::JoinResponse,
         tx: oneshot::Sender<()>,
     ) {
+        // A failed resume can escalate directly to a full restart.
+        if let Some(control) = &self.screen_demand {
+            control.retire();
+        }
         self.local_participant.update_info(join_response.participant.unwrap()); // The sid may have changed
 
         self.handle_participant_update(join_response.other_participants);
@@ -1628,6 +1678,9 @@ impl RoomSession {
     }
 
     fn handle_disconnected(self: &Arc<Self>, reason: DisconnectReason) {
+        if let Some(control) = &self.screen_demand {
+            control.retire();
+        }
         if self.update_connection_state(ConnectionState::Disconnected) {
             self.dispatcher.dispatch(&RoomEvent::Disconnected { reason });
         }

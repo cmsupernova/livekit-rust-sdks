@@ -68,6 +68,10 @@ pub mod ffi {
             has_value: bool,
             bitrate_bps: i32,
         ) -> Result<()>;
+        fn set_encoding_limits(
+            self: &RtpSender,
+            limits: &Vec<RtpEncodingParameters>,
+        ) -> Result<bool>;
 
         fn _shared_rtp_sender() -> SharedPtr<RtpSender>;
     }

@@ -84,6 +84,9 @@ pub struct TrackPublishOptions {
     pub dtx: bool,
     pub red: bool,
     pub simulcast: bool,
+    /// For simulcast screenshares, reserve part of the video budget for
+    /// a motion-capable lower layer instead of the default 3 fps layer.
+    pub screen_low_layer: bool,
     // pub name: String,
     pub source: TrackSource,
     pub stream: String,
@@ -108,6 +111,7 @@ impl Default for TrackPublishOptions {
             dtx: true,
             red: true,
             simulcast: true,
+            screen_low_layer: false,
             source: TrackSource::Unknown,
             stream: "".to_string(),
             preconnect_buffer: false,
@@ -155,6 +159,33 @@ pub fn compute_video_encodings(
 
     if !options.simulcast {
         return into_rtp_encodings(width, height, &[initial_preset]);
+    }
+
+    if screenshare && options.screen_low_layer {
+        // Match LiveKit's two-stream ordering: q (LOW), h (MEDIUM).
+        // libwebrtc sheds the last encoding first. The legacy helper
+        // reverses the vector, so keep the opt-in path separate.
+        let mut encodings = into_rtp_encodings(width, height, &[initial_preset]);
+        let low_bps = screenshare::low_layer_bitrate(encoding.max_bitrate);
+        if width.max(height) >= 480 && width.min(height) >= 2 && low_bps > 0 {
+            let scale = 2.0_f64
+                .max(width.max(height) as f64 / 1280.0)
+                .max(width.min(height) as f64 / 720.0);
+            let main = &mut encodings[0];
+            main.rid = VIDEO_RIDS[1].to_string();
+            main.max_bitrate = Some(encoding.max_bitrate - low_bps);
+            encodings.insert(
+                0,
+                RtpEncodingParameters {
+                    rid: VIDEO_RIDS[0].to_string(),
+                    scale_resolution_down_by: Some(scale),
+                    max_bitrate: Some(low_bps),
+                    max_framerate: Some(encoding.max_framerate.min(15.0)),
+                    ..Default::default()
+                },
+            );
+        }
+        return encodings;
     }
 
     let mut simulcast_presets = compute_default_simulcast_presets(screenshare, &initial_preset);
@@ -381,6 +412,10 @@ pub mod screenshare {
 
     pub const PRESETS: &[VideoPreset] =
         &[H360_FPS3, H720_FPS5, H720_FPS15, H1080_FPS15, H1080_FPS30];
+
+    pub(crate) fn low_layer_bitrate(total_bps: u64) -> u64 {
+        (total_bps / 5).min(H720_FPS15.encoding.max_bitrate)
+    }
 
     /// Only one additional layer for screenshares. (Prioritize quality)
     pub fn compute_default_simulcast_preset(initial: &VideoPreset) -> VideoPreset {

@@ -16,6 +16,11 @@
 
 #include "livekit/video_encoder_factory.h"
 
+#include <algorithm>
+#include <atomic>
+#include <optional>
+#include <utility>
+
 #include "api/environment/environment_factory.h"
 #include "api/video_codecs/sdp_video_format.h"
 #include "api/video_codecs/video_encoder.h"
@@ -24,7 +29,9 @@
 #include "livekit/nvenc_timing.h"
 #include "media/base/media_constants.h"
 #include "media/engine/simulcast_encoder_adapter.h"
+#include "modules/video_coding/include/video_error_codes.h"
 #include "rtc_base/logging.h"
+#include "screen_h264.h"
 #if defined(RTC_USE_LIBAOM_AV1_ENCODER)
 #include "api/video_codecs/video_encoder_factory_template_libaom_av1_adapter.h"
 #endif
@@ -63,6 +70,125 @@ using Factory = webrtc::VideoEncoderFactoryTemplate<
     webrtc::LibvpxVp9EncoderTemplateAdapter>;
 
 namespace {
+
+// The built-in OpenH264 encoder does not implement Constrained High. Never
+// let a fuzzy match or the simulcast adapter send Baseline on its payload.
+bool HardwareOnlyProfile(const webrtc::SdpVideoFormat& format) {
+#if defined(USE_NVIDIA_VIDEO_CODEC) || defined(USE_MFT_VIDEO_CODEC) || \
+    defined(USE_VAAPI_VIDEO_CODEC)
+  return livekit::IsScreenConstrainedHigh(format);
+#else
+  return false;
+#endif
+}
+
+// Each factory creates a lightweight encoder; only InitEncode opens a
+// session. Keep the objects stable for concurrent GetEncoderInfo calls, and
+// release the old session (including any texture claim) before opening the
+// next. Failed candidates are never revisited, even on an adapter resize.
+class HardwareFallbackEncoder final : public webrtc::VideoEncoder {
+ public:
+  using Candidates = std::vector<std::unique_ptr<webrtc::VideoEncoder>>;
+  explicit HardwareFallbackEncoder(Candidates candidates)
+      : candidates_(std::move(candidates)) {}
+
+  int32_t InitEncode(const webrtc::VideoCodec* codec,
+                     const Settings& settings) override {
+    if (!codec)
+      return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
+    if (exhausted_)
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    rates_.reset();
+    settings_.reset();
+    if (codec->mode == webrtc::VideoCodecMode::kScreensharing &&
+        (livekit::screen_experiment_flags().load(std::memory_order_relaxed) & 1u)) {
+      codec_ = *codec;
+      settings_.emplace(settings);
+    }
+    return TryFrom(active_.load(), codec, settings);
+  }
+
+  int32_t RegisterEncodeCompleteCallback(
+      webrtc::EncodedImageCallback* callback) override {
+    callback_ = callback;
+    return Current().RegisterEncodeCompleteCallback(callback);
+  }
+
+  int32_t Release() override {
+    settings_.reset();
+    rates_.reset();
+    return Current().Release();
+  }
+
+  int32_t Encode(
+      const webrtc::VideoFrame& frame,
+      const std::vector<webrtc::VideoFrameType>* frame_types) override {
+    if (exhausted_)
+      return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+    const int32_t result = Current().Encode(frame, frame_types);
+    const size_t next = active_.load() + 1;
+    if (result != WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE)
+      return result;
+    if (!settings_ || next >= candidates_.size()) {
+      exhausted_ = true;
+      return result;
+    }
+
+    Current().Release();
+    if (TryFrom(next, &codec_, *settings_) != WEBRTC_VIDEO_CODEC_OK)
+      return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+    if (rates_)
+      Current().SetRates(*rates_);
+    // The old encoder may already have submitted this frame. Never submit
+    // it twice or pass a native texture across devices. The new session
+    // starts with an IDR on the next input.
+    return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+  }
+
+  void SetRates(const RateControlParameters& rates) override {
+    if (settings_ && active_.load() + 1 < candidates_.size())
+      rates_.emplace(rates);
+    Current().SetRates(rates);
+  }
+  void OnPacketLossRateUpdate(float rate) override {
+    Current().OnPacketLossRateUpdate(rate);
+  }
+  void OnRttUpdate(int64_t rtt_ms) override { Current().OnRttUpdate(rtt_ms); }
+  void OnLossNotification(const LossNotification& loss) override {
+    Current().OnLossNotification(loss);
+  }
+  EncoderInfo GetEncoderInfo() const override { return Current().GetEncoderInfo(); }
+
+ private:
+  webrtc::VideoEncoder& Current() const { return *candidates_[active_.load()]; }
+
+  int32_t TryFrom(size_t first, const webrtc::VideoCodec* codec,
+                  const Settings& settings) {
+    int32_t result = WEBRTC_VIDEO_CODEC_ERROR;
+    for (size_t i = first; i < candidates_.size(); ++i) {
+      auto& encoder = *candidates_[i];
+      result = encoder.InitEncode(codec, settings);
+      if (result == WEBRTC_VIDEO_CODEC_OK && callback_)
+        result = encoder.RegisterEncodeCompleteCallback(callback_);
+      active_.store(i);
+      if (result == WEBRTC_VIDEO_CODEC_OK)
+        break;
+      RTC_LOG(LS_WARNING) << encoder.GetEncoderInfo().implementation_name
+                          << " initialization failed: " << result;
+      encoder.Release();
+    }
+    exhausted_ = result != WEBRTC_VIDEO_CODEC_OK;
+    return result;
+  }
+
+  const Candidates candidates_;
+  std::atomic<size_t> active_{0};
+  bool exhausted_ = false;
+  webrtc::EncodedImageCallback* callback_ = nullptr;
+  webrtc::VideoCodec codec_;
+  std::optional<Settings> settings_;
+  std::optional<RateControlParameters> rates_;
+};
 
 // Staff isolation arm: the stock software H.264 encoder with the codec mode
 // rewritten from kScreensharing to kRealtimeVideo at InitEncode.
@@ -146,6 +272,8 @@ class CameraModeSoftwareFactory : public webrtc::VideoEncoderFactory {
   std::unique_ptr<webrtc::VideoEncoder> Create(
       const webrtc::Environment& env,
       const webrtc::SdpVideoFormat& format) override {
+    if (HardwareOnlyProfile(format))
+      return nullptr;
     auto encoder = inner_.Create(env, format);
     if (encoder && format.name == "H264") {
       return std::make_unique<CameraModeH264Encoder>(std::move(encoder));
@@ -172,35 +300,40 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
   if (webrtc::NvidiaVideoEncoderFactory::IsSupported()) {
     factories_.push_back(std::make_unique<webrtc::NvidiaVideoEncoderFactory>());
     livekit::mft_diag_flag(1);
-  } else {
+  }
 #endif
 
+  // CUDA discovery neither verifies NVENC support nor reserves a session.
 #if defined(USE_MFT_VIDEO_CODEC)
-    if (webrtc::MftVideoEncoderFactory::IsSupported()) {
-      factories_.push_back(std::make_unique<webrtc::MftVideoEncoderFactory>());
-      livekit::mft_diag_flag(2);
-    }
+  if (webrtc::MftVideoEncoderFactory::IsSupported()) {
+    factories_.push_back(std::make_unique<webrtc::MftVideoEncoderFactory>());
+    livekit::mft_diag_flag(2);
+  }
 #endif
 
 #if defined(USE_VAAPI_VIDEO_CODEC)
-    if (webrtc::VAAPIVideoEncoderFactory::IsSupported()) {
-      factories_.push_back(std::make_unique<webrtc::VAAPIVideoEncoderFactory>());
-    }
-#endif
-
-#if defined(USE_NVIDIA_VIDEO_CODEC)
+  if (webrtc::VAAPIVideoEncoderFactory::IsSupported()) {
+    factories_.push_back(std::make_unique<webrtc::VAAPIVideoEncoderFactory>());
   }
 #endif
 }
 
 std::vector<webrtc::SdpVideoFormat>
 VideoEncoderFactory::InternalFactory::GetSupportedFormats() const {
-  std::vector<webrtc::SdpVideoFormat> formats = Factory().GetSupportedFormats();
-
+  auto formats = Factory().GetSupportedFormats();
   for (const auto& factory : factories_) {
-    auto supported_formats = factory->GetSupportedFormats();
-    formats.insert(formats.end(), supported_formats.begin(),
-                   supported_formats.end());
+    for (const auto& format : factory->GetSupportedFormats()) {
+      // Keep the software codec order, but advertise the hardware level
+      // for the same H.264 profile/packetization instead of listing it twice.
+      auto existing = std::find_if(formats.begin(), formats.end(),
+          [&](const auto& other) { return format.IsSameCodec(other); });
+      if (existing == formats.end()) {
+        formats.push_back(format);
+      } else if (format.name == "H264" &&
+                 format.parameters == livekit::ScreenH264Format(false).parameters) {
+        existing->parameters = format.parameters;
+      }
+    }
   }
   return formats;
 }
@@ -209,6 +342,15 @@ VideoEncoderFactory::CodecSupport
 VideoEncoderFactory::InternalFactory::QueryCodecSupport(
     const webrtc::SdpVideoFormat& format,
     std::optional<std::string> scalability_mode) const {
+  if (HardwareOnlyProfile(format)) {
+    if (!scalability_mode || scalability_mode == "L1T1") {
+      for (const auto& factory : factories_) {
+        if (format.IsCodecInList(factory->GetSupportedFormats()))
+          return {.is_supported = true, .is_power_efficient = true};
+      }
+    }
+    return {.is_supported = false};
+  }
   auto original_format =
       webrtc::FuzzyMatchSdpVideoFormat(Factory().GetSupportedFormats(), format);
   return original_format
@@ -222,6 +364,10 @@ VideoEncoderFactory::InternalFactory::Create(
     const webrtc::SdpVideoFormat& format) {
   const uint32_t isolation_mode =
       livekit::screen_encoder_mode().load(std::memory_order_relaxed);
+
+  if (HardwareOnlyProfile(format) &&
+      (!livekit::ScreenHighEnabled() || isolation_mode == 3 || isolation_mode == 4))
+    return nullptr;
 
   if (isolation_mode == 3) {
     auto original_format =
@@ -285,12 +431,23 @@ VideoEncoderFactory::InternalFactory::Create(
   }
 #endif
 
+  // Includes forced hardware modes missing from this build.
+  if (isolation_mode != 0)
+    return nullptr;
+
+  HardwareFallbackEncoder::Candidates candidates;
   for (const auto& factory : factories_) {
-    for (const auto& supported_format : factory->GetSupportedFormats()) {
-      if (supported_format.IsSameCodec(format))
-        return factory->Create(env, format);
-    }
+    if (!format.IsCodecInList(factory->GetSupportedFormats()))
+      continue;
+    if (auto encoder = factory->Create(env, format))
+      candidates.push_back(std::move(encoder));
   }
+  if (candidates.size() > 1 && format.name == "H264")
+    return std::make_unique<HardwareFallbackEncoder>(std::move(candidates));
+  if (!candidates.empty())
+    return std::move(candidates.front());
+  if (HardwareOnlyProfile(format))
+    return nullptr;
 
   auto original_format =
       webrtc::FuzzyMatchSdpVideoFormat(Factory().GetSupportedFormats(), format);
@@ -343,9 +500,14 @@ std::unique_ptr<webrtc::VideoEncoder> VideoEncoderFactory::Create(
     // a plausible wrong measurement is strictly worse than no measurement.
     const uint32_t isolation_mode =
         livekit::screen_encoder_mode().load(std::memory_order_relaxed);
+    const bool hardware_only = HardwareOnlyProfile(format);
+    if (hardware_only && (!livekit::ScreenHighEnabled() ||
+                          isolation_mode == 3 || isolation_mode == 4))
+      return nullptr;
     encoder = std::make_unique<webrtc::SimulcastEncoderAdapter>(
         env, internal_factory_.get(),
-        isolation_mode != 0 ? nullptr : software_factory_.get(), format);
+        isolation_mode != 0 || hardware_only ? nullptr : software_factory_.get(),
+        format);
   }
 
   return encoder;

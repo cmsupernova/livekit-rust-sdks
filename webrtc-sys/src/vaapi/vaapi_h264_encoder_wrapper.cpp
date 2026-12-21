@@ -239,7 +239,10 @@ static void sps_rbsp(VA264Context* context, bitstream* bs) {
                    1); /* constraint_set2_flag */
   bitstream_put_ui(bs, !!(context->constraint_set_flag & 8),
                    1);        /* constraint_set3_flag */
-  bitstream_put_ui(bs, 0, 4); /* reserved_zero_4bits */
+  // The screen High experiment is progressive, I/P-only (constraint
+  // sets 4 and 5). Set 3 would instead describe an intra-only stream.
+  bitstream_put_ui(bs, profile_idc == PROFILE_IDC_HIGH &&
+                           context->config.ip_period == 1 ? 0xC : 0, 4);
   bitstream_put_ui(bs, context->seq_param.level_idc, 8); /* level_idc */
   bitstream_put_ue(
       bs, context->seq_param.seq_parameter_set_id); /* seq_parameter_set_id */
@@ -753,7 +756,6 @@ static int init_va(VA264Context* context, VADisplay va_dpy) {
         break;
 
       case VAProfileH264High:
-        context->constraint_set_flag |= (1 << 3); /* Annex A.2.4 */
         RTC_LOG(LS_INFO) << "Use profile VAProfileH264High";
         break;
       default:
@@ -1432,6 +1434,8 @@ static int render_picture(VA264Context* context) {
       (context->current_frame_type != FRAME_B);
   context->pic_param.pic_fields.bits.entropy_coding_mode_flag =
       context->config.h264_entropy_mode;
+  context->pic_param.pic_fields.bits.transform_8x8_mode_flag =
+      context->config.h264_profile == VAProfileH264High;
   context->pic_param.pic_fields.bits.deblocking_filter_control_present_flag = 1;
   context->pic_param.frame_num = context->current_frame_num;
   context->pic_param.coded_buf =

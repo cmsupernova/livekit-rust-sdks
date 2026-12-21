@@ -6,6 +6,8 @@
 #include <mftransform.h>
 #include <mfidl.h>
 
+#include "../screen_h264.h"
+#include "api/video_codecs/h264_profile_level_id.h"
 #include "mft_h264_encoder_impl.h"
 #include "rtc_base/logging.h"
 
@@ -41,17 +43,8 @@ static bool HasHardwareH264Mft() {
 }
 
 MftVideoEncoderFactory::MftVideoEncoderFactory() {
-  // Constrained Baseline, Level 5.2 — matches the Nvidia factory so MFT fallback
-  // can negotiate the same higher resolutions (up to 2560x1440 @ 60fps) that
-  // Rift's Forge tier advertises. MFT does not read profile-level-id directly
-  // (it auto-negotiates via MF_MT_FRAME_SIZE), but the SDP answer needs Level 5.2
-  // for the browser/peer to accept large resolutions.
-  std::map<std::string, std::string> baselineParameters = {
-      {"profile-level-id", "42e034"},
-      {"level-asymmetry-allowed", "1"},
-      {"packetization-mode", "1"},
-  };
-  supported_formats_.push_back(SdpVideoFormat("H264", baselineParameters));
+  supported_formats_.push_back(livekit::ScreenH264Format(false));
+  supported_formats_.push_back(livekit::ScreenH264Format(true));
 }
 
 MftVideoEncoderFactory::~MftVideoEncoderFactory() {}
@@ -69,8 +62,20 @@ std::unique_ptr<VideoEncoder> MftVideoEncoderFactory::Create(
     const SdpVideoFormat& format) {
   for (const auto& supported_format : supported_formats_) {
     if (format.IsSameCodec(supported_format)) {
-      RTC_LOG(LS_INFO) << "Using Windows MFT hardware encoder for H264";
-      return std::make_unique<MftH264EncoderImpl>(env);
+      uint8_t high_level = 0;
+      if (livekit::IsScreenConstrainedHigh(format)) {
+        if (!livekit::ScreenHighEnabled())
+          return nullptr;
+        const auto id = format.parameters.find("profile-level-id");
+        if (id == format.parameters.end())
+          return nullptr;
+        const auto profile = ParseH264ProfileLevelId(id->second.c_str());
+        if (!profile || profile->profile != H264Profile::kProfileConstrainedHigh)
+          return nullptr;
+        high_level = static_cast<uint8_t>(profile->level);
+      }
+      RTC_LOG(LS_INFO) << "Creating Windows MFT H264 candidate";
+      return std::make_unique<MftH264EncoderImpl>(env, high_level);
     }
   }
   return nullptr;

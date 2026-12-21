@@ -335,6 +335,12 @@ inline std::atomic<uint32_t>& screen_encoder_mode() {
   return mode;
 }
 
+// Per-share staff opt-ins. Zero is the production path.
+inline std::atomic<uint32_t>& screen_experiment_flags() {
+  static std::atomic<uint32_t> flags{0};
+  return flags;
+}
+
 inline std::atomic<uint32_t>& nvenc_output_delay() {
   static std::atomic<uint32_t> delay{0};
   return delay;

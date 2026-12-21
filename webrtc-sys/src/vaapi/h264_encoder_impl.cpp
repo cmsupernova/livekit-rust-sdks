@@ -1,4 +1,5 @@
 #include "h264_encoder_impl.h"
+#include "../screen_h264_bitstream.h"
 
 #include <algorithm>
 #include <cmath>
@@ -93,7 +94,9 @@ void VAAPIH264EncoderWrapper::ReportError() {
 int32_t VAAPIH264EncoderWrapper::InitEncode(
     const VideoCodec* inst,
     const VideoEncoder::Settings& settings) {
-  if (!inst || inst->codecType != kVideoCodecH264) {
+  if (!inst || inst->codecType != kVideoCodecH264 ||
+      (profile_ == H264Profile::kProfileConstrainedHigh &&
+       inst->mode != VideoCodecMode::kScreensharing)) {
     ReportError();
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
   }
@@ -192,7 +195,7 @@ int32_t VAAPIH264EncoderWrapper::Release() {
 int32_t VAAPIH264EncoderWrapper::Encode(
     const VideoFrame& input_frame,
     const std::vector<VideoFrameType>* frame_types) {
-  if (!encoder_) {
+  if (!encoder_ || !encoder_->IsInitialized()) {
     ReportError();
     return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
   }
@@ -252,6 +255,13 @@ int32_t VAAPIH264EncoderWrapper::Encode(
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
 
+  if (profile_ == H264Profile::kProfileConstrainedHigh &&
+      !livekit::CheckConstrainedHigh(output.data(), output.size(),
+                                     static_cast<uint8_t>(level_), false)) {
+    RTC_LOG(LS_ERROR) << "VAAPI driver did not honor negotiated Constrained High";
+    Release();  // Do not deliver dependent frames after a rejected IDR.
+    return WEBRTC_VIDEO_CODEC_ERROR;
+  }
   encoded_image_.SetEncodedData(
       EncodedImageBuffer::Create(output.data(), output.size()));
   encoded_image_.set_size(output.size());

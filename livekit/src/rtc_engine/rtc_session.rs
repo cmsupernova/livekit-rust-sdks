@@ -174,6 +174,8 @@ pub enum SessionEvent {
     LocalTrackSubscribed {
         track_sid: String,
     },
+    SubscribedQualityUpdate(proto::SubscribedQualityUpdate),
+    PublisherNegotiated,
     Close {
         source: String,
         reason: DisconnectReason,
@@ -1089,6 +1091,9 @@ impl SessionInner {
                 let answer =
                     SessionDescription::parse(&answer.sdp, answer.r#type.parse().unwrap()).unwrap(); // Unwrap is ok, the server shouldn't give us an invalid sdp
                 self.publisher_pc.set_remote_description(answer).await?;
+                if self.options.screen_demand_control {
+                    let _ = self.emitter.send(SessionEvent::PublisherNegotiated);
+                }
 
                 if self.fast_publish.load(Ordering::Acquire) {
                     if self.negotiation_queue.waiting_for_answer.swap(false, Ordering::AcqRel) {
@@ -1191,6 +1196,11 @@ impl SessionInner {
                 let _ = self.emitter.send(SessionEvent::LocalTrackSubscribed {
                     track_sid: track_subscribed.track_sid,
                 });
+            }
+            proto::signal_response::Message::SubscribedQualityUpdate(update)
+                if self.options.screen_demand_control =>
+            {
+                let _ = self.emitter.send(SessionEvent::SubscribedQualityUpdate(update));
             }
             proto::signal_response::Message::RequestResponse(request_response) => {
                 if let Some(event) =
@@ -1615,6 +1625,12 @@ impl SessionInner {
                 },
             );
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let try_high = options.source == crate::room::track::TrackSource::Screenshare
+                && libwebrtc::native::screen_experiment_flags() & 8 != 0;
+            #[cfg(target_arch = "wasm32")]
+            let try_high = false;
+            let mut high = Vec::new();
             let mut matched = Vec::new();
             let mut partial_matched = Vec::new();
             let mut unmatched = Vec::new();
@@ -1623,6 +1639,18 @@ impl SessionInner {
                 let mime_type = codec.mime_type.to_lowercase();
                 if mime_type == format!("video/{}", options.video_codec.as_str()) {
                     if let Some(sdp_fmtp_line) = codec.sdp_fmtp_line.as_ref() {
+                        // Only opt-in screen senders should negotiate the new
+                        // hardware profile. Keep Baseline in the offer.
+                        if cfg!(any(target_os = "windows", target_os = "linux"))
+                            && sdp_fmtp_line.contains("profile-level-id=640c")
+                            && sdp_fmtp_line.contains("packetization-mode=1")
+                        {
+                            if try_high {
+                                high.push(codec);
+                                continue;
+                            }
+                            continue;
+                        }
                         // Prefer Constrained Baseline (42e0xx) across all levels for universal
                         // cross-browser/decoder compatibility while preserving encoder factory
                         // order (so hardware 42e034 Level 5.2 stays ahead of OpenH264 42e01f).
@@ -1637,9 +1665,9 @@ impl SessionInner {
                 }
             }
 
-            matched.append(&mut partial_matched);
-
-            transceiver.set_codec_preferences(matched)?;
+            high.append(&mut matched);
+            high.append(&mut partial_matched);
+            transceiver.set_codec_preferences(high)?;
 
             // Resolve the degradation preference for this publisher:
             //   1. Honour whatever the caller put in TrackPublishOptions.

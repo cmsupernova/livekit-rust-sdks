@@ -297,6 +297,14 @@ uint64_t screen_d3d_input_adapter() {
   return livekit::d3d_input_active_luid();
 }
 
+void screen_set_experiment_flags(uint32_t flags) {
+  livekit::screen_experiment_flags().store(flags & 31u, std::memory_order_relaxed);
+}
+
+uint32_t screen_experiment_flags() {
+  return livekit::screen_experiment_flags().load(std::memory_order_relaxed);
+}
+
 void screen_set_encoder_mode(uint32_t mode) {
   livekit::screen_encoder_mode().store(mode > 5 ? 0 : mode,
                                        std::memory_order_relaxed);

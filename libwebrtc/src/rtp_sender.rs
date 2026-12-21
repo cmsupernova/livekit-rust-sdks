@@ -48,6 +48,16 @@ impl RtpSender {
         self.handle.set_parameters(parameters)
     }
 
+    /// Edit only activity and bitrate on the live sender, preserving the RTP
+    /// transaction. The callback receives RID, encoding count, active and
+    /// maximum bitrate in bps. A lone encoding may have no RID.
+    pub fn update_encoding_limits(
+        &self,
+        update: impl FnMut(&str, usize, &mut bool, &mut Option<i32>),
+    ) -> Result<(), RtcError> {
+        self.handle.update_encoding_limits(update)
+    }
+
     /// Sets only the sender's degradation preference, mutating the live native
     /// RtpParameters in place so transaction_id and encodings are preserved.
     /// The generic `set_parameters` path cannot carry those fields, so it

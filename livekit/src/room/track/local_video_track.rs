@@ -16,14 +16,18 @@ use std::{fmt::Debug, sync::Arc};
 
 use libwebrtc::{prelude::*, stats::RtcStats};
 use livekit_protocol as proto;
+use parking_lot::Mutex;
 
 use super::TrackInner;
-use crate::{prelude::*, rtc_engine::lk_runtime::LkRuntime};
+use crate::{options, prelude::*, rtc_engine::lk_runtime::LkRuntime};
 
 #[derive(Clone)]
 pub struct LocalVideoTrack {
     inner: Arc<TrackInner>,
     source: RtcVideoSource,
+    // All clones must serialize sender GetParameters/SetParameters transactions.
+    // Some(limit) also records the opt-in low layer's original ceiling.
+    sender_limits: Arc<Mutex<Option<u64>>>,
 }
 
 impl Debug for LocalVideoTrack {
@@ -46,6 +50,7 @@ impl LocalVideoTrack {
                 MediaStreamTrack::Video(rtc_track),
             )),
             source,
+            sender_limits: Default::default(),
         }
     }
 
@@ -143,15 +148,62 @@ impl LocalVideoTrack {
     ///
     /// Returns `InvalidState` if the track is not currently published.
     pub fn set_max_bitrate(&self, bitrate_bps: Option<u32>) -> Result<(), RtcError> {
-        let Some(transceiver) = self.transceiver() else {
-            return Err(RtcError {
-                error_type: RtcErrorType::InvalidState,
-                message: "track is not published".to_owned(),
-            });
+        let limits = self.sender_limits.lock();
+        let sender = self.sender()?;
+        let total = bitrate_bps.map(|bps| bps.min(i32::MAX as u32) as i32);
+        let Some(low_cap) = *limits else {
+            return sender.set_encoding_max_bitrate(total);
         };
-        transceiver
-            .sender()
-            .set_encoding_max_bitrate(bitrate_bps.map(|bps| bps.min(i32::MAX as u32) as i32))
+        // A live cap is for the whole share, not for each RID independently.
+        let low = total
+            .map_or(low_cap, |bps| low_cap.min(options::screenshare::low_layer_bitrate(bps as u64)))
+            as i32;
+        sender.update_encoding_limits(|rid, count, _, limit| {
+            *limit = match (count, rid) {
+                (2, "q") => Some(low),
+                (2, "h") => total.map(|bps| bps - low),
+                _ => total,
+            };
+        })
+    }
+
+    fn sender(&self) -> Result<RtpSender, RtcError> {
+        self.transceiver().map(|t| t.sender()).ok_or_else(|| RtcError {
+            error_type: RtcErrorType::InvalidState,
+            message: "track is not published".to_owned(),
+        })
+    }
+
+    pub(crate) fn set_screen_low_cap(&self, cap: Option<u64>) {
+        *self.sender_limits.lock() = cap;
+    }
+
+    /// Returns true only if every negotiated encoding was successfully paused.
+    /// An absent quality is unknown, not a request to turn off the layer.
+    pub(crate) fn set_subscribed_qualities(
+        &self,
+        [low, medium, high]: [Option<bool>; 3],
+    ) -> Result<bool, RtcError> {
+        let _guard = self.sender_limits.lock();
+        let mut paused = true;
+        self.sender()?.update_encoding_limits(|rid, count, active, _| {
+            *active = if count == 1 {
+                // libwebrtc strips single RIDs. Any demand needs this sender,
+                // even when the SFU requests LOW for a single HIGH publication.
+                high != Some(false) || low == Some(true) || medium == Some(true)
+            } else {
+                match options::video_quality_for_rid(rid) {
+                    Some(proto::VideoQuality::Low) => low.unwrap_or(true),
+                    Some(proto::VideoQuality::Medium) => {
+                        medium.unwrap_or(true) || (count == 2 && high == Some(true))
+                    }
+                    Some(proto::VideoQuality::High) => high.unwrap_or(true),
+                    _ => true,
+                }
+            };
+            paused &= !*active;
+        })?;
+        Ok(paused)
     }
 
     pub(crate) fn transceiver(&self) -> Option<RtpTransceiver> {
@@ -159,6 +211,10 @@ impl LocalVideoTrack {
     }
 
     pub(crate) fn set_transceiver(&self, transceiver: Option<RtpTransceiver>) {
+        let mut limits = self.sender_limits.lock();
+        if transceiver.is_none() {
+            *limits = None;
+        }
         self.inner.info.write().transceiver = transceiver;
     }
 

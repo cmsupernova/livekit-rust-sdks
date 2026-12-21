@@ -1,5 +1,6 @@
 [package]
 name = "webrtc-sys"
+links = "livekit_webrtc_sys"
 version = "0.3.27"
 edition.workspace = true
 homepage = "https://livekit.io"

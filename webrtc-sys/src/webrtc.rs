@@ -188,6 +188,10 @@ pub mod ffi {
         /// Selects the native H.264 factory for a staff isolation run:
         /// 0 auto, 1 NVIDIA, 2 MFT, 3 software, 4 software-camera, 5 event MFT.
         fn screen_set_encoder_mode(mode: u32);
+        /// 1 runtime HW retry, 2 Intel NV12, 4 MFT pool, 8 constrained High,
+        /// 16 Linux VAAPI decode. Zero resets all experiments.
+        fn screen_set_experiment_flags(flags: u32);
+        fn screen_experiment_flags() -> u32;
         /// Current MFT encoder diagnostic state (not drained on read).
         fn mft_diag_read() -> MftDiag;
         fn mft_timing_take() -> MftTiming;

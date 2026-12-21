@@ -129,6 +129,8 @@ void nvenc_set_screen_profile(uint32_t profile);
 
 // Factory: 0 auto, 1 NVIDIA, 2 MFT, 3 software, 4 software-camera, 5 event MFT.
 void screen_set_encoder_mode(uint32_t mode);
+void screen_set_experiment_flags(uint32_t flags);
+uint32_t screen_experiment_flags();
 
 // Reads (does not drain) the MFT diagnostic state: stage/hr of the last MFT
 // encoder attempt plus factory registration flags. See nvenc_timing.h.

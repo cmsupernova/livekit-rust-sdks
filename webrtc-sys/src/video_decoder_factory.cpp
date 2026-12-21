@@ -40,6 +40,10 @@
 #include "nvidia/nvidia_decoder_factory.h"
 #endif
 
+#if defined(LIVEKIT_LINUX_VAAPI_DECODER)
+#include "vaapi/h264_decoder.h"
+#endif
+
 namespace livekit_ffi {
 
 namespace {
@@ -264,6 +268,17 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
   }
 
   if (auto sw = CreateSoftwareDecoder(env, format)) {
+#if defined(LIVEKIT_LINUX_VAAPI_DECODER)
+    // Preserve platform decoder priority and never try VAAPI without a
+    // software decoder ready to replay a keyframe on failure.
+    if (absl::EqualsIgnoreCase(format.name, webrtc::kH264CodecName) &&
+        VaapiDecodeEnabled()) {
+      if (auto hw = CreateVaapiH264Decoder()) {
+        return std::make_unique<FallbackVideoDecoder>(std::move(hw),
+                                                      std::move(sw));
+      }
+    }
+#endif
     return sw;
   }
 

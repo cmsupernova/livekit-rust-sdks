@@ -134,4 +134,29 @@ void RtpSender::set_encoding_max_bitrate(bool has_value,
     throw BridgeException(serialize_error(to_error(error)));
 }
 
+bool RtpSender::set_encoding_limits(
+    const rust::Vec<RtpEncodingParameters>& limits) const {
+  // Keep negotiated codec, RTX, priority and other native-only parameters
+  // intact. A reconnect can replace the sender between sampling and applying.
+  auto params = sender_->GetParameters();
+  if (params.encodings.size() != limits.size() || limits.empty())
+    return false;
+  for (size_t i = 0; i < limits.size(); ++i) {
+    auto& encoding = params.encodings[i];
+    const auto& limit = limits[i];
+    if (!limit.has_ssrc || encoding.ssrc != limit.ssrc ||
+        encoding.rid != std::string(limit.rid))
+      return false;
+    encoding.active = limit.active;
+    if (limit.has_max_bitrate_bps)
+      encoding.max_bitrate_bps = limit.max_bitrate_bps;
+    else
+      encoding.max_bitrate_bps.reset();
+  }
+  auto error = sender_->SetParameters(params);
+  if (!error.ok())
+    throw BridgeException(serialize_error(to_error(error)));
+  return true;
+}
+
 }  // namespace livekit_ffi

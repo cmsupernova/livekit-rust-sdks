@@ -91,6 +91,7 @@ pub struct EngineOptions {
     pub join_retries: u32,
     /// Enable single peer connection mode
     pub single_peer_connection: bool,
+    pub screen_demand_control: bool,
     /// Optional call-level bitrate constraints for the publisher peer
     /// connection; applied on every session so reconnects keep them.
     pub publisher_bitrate: Option<libwebrtc::peer_connection::BitrateSettings>,
@@ -177,6 +178,8 @@ pub enum EngineEvent {
     LocalTrackSubscribed {
         track_sid: String,
     },
+    SubscribedQualityUpdate(proto::SubscribedQualityUpdate),
+    PublisherNegotiated,
     DataStreamHeader {
         header: proto::data_stream::Header,
         participant_identity: String,
@@ -622,6 +625,12 @@ impl EngineInner {
             }
             SessionEvent::LocalTrackSubscribed { track_sid } => {
                 let _ = self.engine_tx.send(EngineEvent::LocalTrackSubscribed { track_sid });
+            }
+            SessionEvent::SubscribedQualityUpdate(update) => {
+                let _ = self.engine_tx.send(EngineEvent::SubscribedQualityUpdate(update));
+            }
+            SessionEvent::PublisherNegotiated => {
+                let _ = self.engine_tx.send(EngineEvent::PublisherNegotiated);
             }
             SessionEvent::DataStreamHeader { header, participant_identity, encryption_type } => {
                 let _ = self.engine_tx.send(EngineEvent::DataStreamHeader {

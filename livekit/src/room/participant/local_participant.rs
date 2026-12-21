@@ -316,6 +316,14 @@ impl LocalParticipant {
             req.audio_features.push(proto::AudioTrackFeature::TfPreconnectBuffer as i32);
         }
 
+        let screen_video =
+            track.kind() == TrackKind::Video && options.source == TrackSource::Screenshare;
+        let screen_demand = if screen_video {
+            self.session().and_then(|room| room.screen_demand.clone())
+        } else {
+            None
+        };
+        let mut low_cap = None;
         let mut encodings = Vec::default();
         match &track {
             LocalTrack::Video(video_track) => {
@@ -326,6 +334,16 @@ impl LocalParticipant {
                 req.height = resolution.height;
 
                 encodings = compute_video_encodings(req.width, req.height, &options);
+                if screen_video && (screen_demand.is_some() || options.screen_low_layer) {
+                    if encodings.len() == 1 {
+                        // A single stream has no RID in SDP. Signal HIGH, not
+                        // the legacy preset helper's first simulcast RID (q).
+                        encodings[0].rid.clear();
+                    } else if options.screen_low_layer {
+                        low_cap =
+                            encodings.iter().find(|e| e.rid == "q").and_then(|e| e.max_bitrate);
+                    }
+                }
                 req.layers = video_layers_from_encodings(req.width, req.height, &encodings);
 
                 // Populate simulcast_codecs so the server knows this track is simulcasted
@@ -353,6 +371,7 @@ impl LocalParticipant {
                 });
             }
         }
+        let pending_screen = screen_demand.as_ref().map(|control| control.publishing());
         let track_info = self.inner.rtc_engine.add_track(req).await?;
         let publication = LocalTrackPublication::new(track_info.clone(), track.clone());
         track.update_info(track_info); // Update sid + source
@@ -363,12 +382,19 @@ impl LocalParticipant {
         let transceiver =
             self.inner.rtc_engine.create_sender(track.clone(), options.clone(), encodings).await?;
 
+        if let LocalTrack::Video(video) = &track {
+            video.set_screen_low_cap(low_cap);
+        }
         track.set_transceiver(Some(transceiver));
+        if let (Some(control), LocalTrack::Video(video)) = (&screen_demand, &track) {
+            control.published(publication.sid(), video.clone(), options.video_codec);
+        }
 
         self.inner.rtc_engine.publisher_negotiation_needed();
 
         publication.update_publish_options(options);
         self.add_publication(TrackPublication::Local(publication.clone()));
+        drop(pending_screen);
 
         if let Some(local_track_published) = self.local.events.local_track_published.lock().as_ref()
         {
@@ -502,6 +528,9 @@ impl LocalParticipant {
         let TrackPublication::Local(publication) = self.remove_publication(sid)? else {
             return None;
         };
+        if let Some(control) = self.session().and_then(|room| room.screen_demand.clone()) {
+            control.unpublished(sid);
+        }
         let track = publication.track()?;
         Some((publication, track))
     }

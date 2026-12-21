@@ -17,10 +17,13 @@
 #include <codecapi.h>
 #include <wmcodecdsp.h>
 
+#include "../screen_h264.h"
+#include "../screen_h264_bitstream.h"
 #include "livekit/d3d11_texture_buffer.h"
 #include "livekit/nvenc_timing.h"
 #include "livekit/mft_timing.h"
 #include "mft_callback_gate.h"
+#include "mft_input_pool.h"
 
 #include "common_video/h264/h264_common.h"
 #include "common_video/libyuv/include/webrtc_libyuv.h"
@@ -105,9 +108,9 @@ namespace {
 
 // Texture input is on for these adapter vendors only: AMD, whose MFT is the
 // production encoder there and whose system-memory path was measured
-// starving (ProcessInput 80-220 ms at 1080p). Other MFTs keep the path they
-// have always had.
+// starving (ProcessInput 80-220 ms at 1080p), and Intel by opt-in only.
 constexpr UINT kAmdVendorId = 0x1002;
+constexpr UINT kIntelVendorId = 0x8086;
 // An async MFT pipelines a few inputs; the allocator saying "empty" is
 // backpressure and drops the frame rather than growing without bound.
 constexpr DWORD kMaxTextureSamples = 8;
@@ -206,8 +209,10 @@ struct MftH264EncoderImpl::D3DInput {
   std::deque<Opened> opened;
 };
 
-MftH264EncoderImpl::MftH264EncoderImpl(const Environment& env)
-    : env_(env), instance_id_(livekit::d3d_input_next_owner()) {}
+MftH264EncoderImpl::MftH264EncoderImpl(const Environment& env, uint8_t high_level)
+    : instance_id_(livekit::d3d_input_next_owner()),
+      env_(env),
+      high_level_(high_level) {}
 
 MftH264EncoderImpl::~MftH264EncoderImpl() { Release(); }
 
@@ -310,8 +315,10 @@ bool MftH264EncoderImpl::CreateMftEncoder(UINT32 candidate_index,
       if (bytes > 0) {
         std::string name(bytes, '\0');
         if (WideCharToMultiByte(CP_UTF8, 0, friendly_name,
-              static_cast<int>(name_length), name.data(), bytes, nullptr, nullptr) == bytes)
+              static_cast<int>(name_length), name.data(), bytes, nullptr, nullptr) == bytes) {
+          std::lock_guard<std::mutex> lock(name_mutex_);
           encoder_name_ += " (" + name + ")";
+        }
       }
     }
   }
@@ -340,16 +347,23 @@ bool MftH264EncoderImpl::CreateMftEncoder(UINT32 candidate_index,
   adapter_luid_ = adapter_luid;
   LUID activate_luid{};
   UINT32 activate_luid_size = 0;
-  if (!adapter_luid_ &&
-      SUCCEEDED(activates[candidate_index]->GetBlob(
+  if (SUCCEEDED(activates[candidate_index]->GetBlob(
           MFT_ENUM_ADAPTER_LUID, reinterpret_cast<UINT8*>(&activate_luid),
           sizeof(activate_luid), &activate_luid_size)) &&
       activate_luid_size == sizeof(activate_luid))
     adapter_luid_ = livekit_ffi::LuidValue(activate_luid);
 
-  RTC_LOG(LS_INFO) << "Trying hardware MFT candidate " << candidate_index + 1
-                   << "/" << count << ": " << encoder_name_;
-  hr = activates[candidate_index]->ActivateObject(IID_PPV_ARGS(transform_.GetAddressOf()));
+  if ((adapter_luid && adapter_luid_ != adapter_luid) ||
+      (livekit::nvenc_wait_failed.load(std::memory_order_acquire) &&
+       vendor_ == Vendor::kOther)) {
+    // Never open the wrong adapter for shared textures or call back into
+    // a hung NVENC driver via MFT. After a hang require a known other vendor.
+    hr = MF_E_INVALIDMEDIATYPE;
+  } else {
+    RTC_LOG(LS_INFO) << "Trying hardware MFT candidate " << candidate_index + 1
+                     << "/" << count << ": " << encoder_name_;
+    hr = activates[candidate_index]->ActivateObject(IID_PPV_ARGS(transform_.GetAddressOf()));
+  }
   for (UINT32 i = 0; i < count; i++)
     activates[i]->Release();
   CoTaskMemFree(activates);
@@ -413,9 +427,32 @@ bool MftH264EncoderImpl::ConfigureOutputType() {
   media_type_fps_ = max_framerate_;
   out_type->SetUINT32(MF_MT_AVG_BITRATE, target_bps_);
   out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-  out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
-
-  hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
+  hr = out_type->SetUINT32(MF_MT_MPEG2_PROFILE,
+      high_level_ ? eAVEncH264VProfile_ConstrainedHigh : eAVEncH264VProfile_Base);
+  if (SUCCEEDED(hr))
+    hr = transform_->SetOutputType(output_stream_id_, out_type.Get(), 0);
+  if (SUCCEEDED(hr) && high_level_) {
+    Microsoft::WRL::ComPtr<IMFMediaType> actual;
+    hr = transform_->GetOutputCurrentType(output_stream_id_, actual.GetAddressOf());
+    UINT32 profile = 0;
+    if (SUCCEEDED(hr))
+      hr = actual->GetUINT32(MF_MT_MPEG2_PROFILE, &profile);
+    if (SUCCEEDED(hr) && profile != eAVEncH264VProfile_ConstrainedHigh)
+      hr = MF_E_INVALIDMEDIATYPE;
+    // Some drivers provide the headers here instead of signaling a stream
+    // change. Reject a silently substituted SPS while we can still try the
+    // next hardware candidate.
+    UINT32 size = 0;
+    if (SUCCEEDED(hr) &&
+        SUCCEEDED(actual->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &size)) && size) {
+      sequence_header_.resize(size);
+      hr = actual->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, sequence_header_.data(),
+                           size, nullptr);
+      if (SUCCEEDED(hr) && !livekit::CheckConstrainedHigh(
+              sequence_header_.data(), size, high_level_, true))
+        hr = MF_E_INVALIDMEDIATYPE;
+    }
+  }
   if (FAILED(hr)) {
     RTC_LOG(LS_ERROR) << "MFT SetOutputType failed: 0x" << std::hex << hr;
     livekit::mft_diag_stage(6, static_cast<uint32_t>(hr));
@@ -511,6 +548,10 @@ bool MftH264EncoderImpl::ConfigureCodecBeforeMediaType() {
   hr = codec_api_->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames);
   if (FAILED(hr)) {
     RTC_LOG(LS_WARNING) << "MFT rejected zero B-frames: 0x" << std::hex << hr;
+    if (high_level_) {
+      livekit::mft_diag_stage(6, static_cast<uint32_t>(hr));
+      return false;
+    }
   }
 
   if (codec_.mode == VideoCodecMode::kScreensharing) {
@@ -936,6 +977,12 @@ bool MftH264EncoderImpl::StartStreaming() {
 
 int32_t MftH264EncoderImpl::InitEncode(const VideoCodec* inst,
                                         const VideoEncoder::Settings&) {
+  if (high_level_ && (!inst || inst->mode != VideoCodecMode::kScreensharing ||
+                      !livekit::ScreenHighEnabled()))
+    return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
+  experiments_ = inst && inst->mode == VideoCodecMode::kScreensharing
+                     ? livekit::screen_experiment_flags().load(std::memory_order_relaxed)
+                     : 0;
   rate_live_ = true;
   hrd_live_ = true;
   delivered_output_ = false;
@@ -945,7 +992,7 @@ int32_t MftH264EncoderImpl::InitEncode(const VideoCodec* inst,
 int32_t MftH264EncoderImpl::InitEncodeAny(const VideoCodec* inst) {
   // Texture input first, from the MFTs on the capturer's adapter. It counts
   // only if texture input really comes on; anything short of that (no offer,
-  // not AMD, not D3D11-aware, a failed init with the manager) falls through
+  // vendor not allowed, not D3D11-aware, a failed manager) falls through
   // to the classic enumeration below, which runs exactly as it always has.
   const uint64_t texture_adapter =
       livekit::d3d_input_requested().load(std::memory_order_relaxed);
@@ -1005,6 +1052,12 @@ int32_t MftH264EncoderImpl::InitEncodeClassic(const VideoCodec* inst) {
   return result;
 }
 
+bool MftH264EncoderImpl::TextureVendorAllowed(UINT vendor_id) const {
+  return vendor_id == kAmdVendorId ||
+         (vendor_id == kIntelVendorId && (experiments_ & 2u)) ||
+         livekit::d3d_input_any_vendor().load(std::memory_order_relaxed);
+}
+
 bool MftH264EncoderImpl::TextureInputAllowed(uint64_t luid) {
   if (livekit::d3d_input_failed().load(std::memory_order_relaxed) == luid) {
     // Failed at runtime earlier this session; keep reporting that, with the
@@ -1021,8 +1074,8 @@ bool MftH264EncoderImpl::TextureInputAllowed(uint64_t luid) {
     livekit::mft_d3d_stage(3, static_cast<uint32_t>(E_FAIL));
     return false;
   }
-  if (desc.VendorId != kAmdVendorId &&
-      !livekit::d3d_input_any_vendor().load(std::memory_order_relaxed)) {
+  if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+      !TextureVendorAllowed(desc.VendorId)) {
     livekit::mft_d3d_stage(3, desc.VendorId);
     return false;
   }
@@ -1035,7 +1088,9 @@ int32_t MftH264EncoderImpl::InitEncodeCandidate(const VideoCodec* inst,
                                                uint64_t texture_adapter) {
   if (!inst || inst->codecType != kVideoCodecH264)
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
-  if (inst->maxFramerate == 0 || inst->width < 1 || inst->height < 1)
+  if (inst->maxFramerate == 0 || inst->width < 1 || inst->height < 1 ||
+      (inst->width & 1) || (inst->height & 1) ||
+      uint64_t{inst->width} * inst->height * 2 > (std::numeric_limits<DWORD>::max)())
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
 
   Release();
@@ -1089,7 +1144,7 @@ int32_t MftH264EncoderImpl::InitEncodeCandidate(const VideoCodec* inst,
   }
 
   // The D3D manager must reach the MFT before any media type. A texture
-  // attempt that declines (not AMD, not D3D11-aware, any setup failure) ends
+  // attempt that declines (vendor, D3D11 support, any setup failure) ends
   // here and hands over to the classic path.
   if (texture_adapter && !EnableD3DInput())
     return WEBRTC_VIDEO_CODEC_ERROR;
@@ -1113,6 +1168,15 @@ int32_t MftH264EncoderImpl::InitEncodeCandidate(const VideoCodec* inst,
     return WEBRTC_VIDEO_CODEC_ERROR;
   if (!ConfigureInputType() || !StartStreaming())
     return WEBRTC_VIDEO_CODEC_ERROR;
+
+  if (d3d_ && livekit::d3d_input_requested().load(std::memory_order_relaxed) !=
+                  d3d_->luid)
+    return WEBRTC_VIDEO_CODEC_ERROR;
+  if (!d3d_ && (experiments_ & 4u)) {
+    input_pool_ = std::make_unique<MftInputPool>(width_ * (height_ + height_ / 2));
+    std::lock_guard<std::mutex> lock(name_mutex_);
+    encoder_name_ += " (input pool)";
+  }
 
   livekit::mft_diag_stage(10, 0);
   RTC_LOG(LS_INFO) << "MFT H264 encoder initialized: " << width_ << "x"
@@ -1158,6 +1222,9 @@ int32_t MftH264EncoderImpl::RegisterEncodeCompleteCallback(
 }
 
 int32_t MftH264EncoderImpl::Release() {
+  // A standby fallback that never opened a transform owns no diagnostics.
+  if (!mf_started_)
+    return WEBRTC_VIDEO_CODEC_OK;
   if (event_pump_) {
     event_pump_->Stop();
     event_pump_.Reset();
@@ -1203,6 +1270,7 @@ int32_t MftH264EncoderImpl::Release() {
   // MFShutdown.
   WithdrawTextureInput();
   d3d_.reset();
+  input_pool_.reset();
   adapter_luid_ = 0;
   d3d_attempted_ = false;
   retry_in_memory_.store(false, std::memory_order_relaxed);
@@ -1221,7 +1289,10 @@ int32_t MftH264EncoderImpl::Release() {
   bitrate_failure_logged_ = false;
   runtime_failed_ = false;
   progress_.Reset();
-  encoder_name_ = "Windows MFT H264 Encoder";
+  {
+    std::lock_guard<std::mutex> lock(name_mutex_);
+    encoder_name_ = "Windows MFT H264 Encoder";
+  }
   rate_from_media_fps_ = false;
   vendor_ = Vendor::kOther;
   rate_mode_ = 0;
@@ -1254,6 +1325,7 @@ int32_t MftH264EncoderImpl::RuntimeFailure(const char* operation, HRESULT hr) {
   // software; see RetryInMemory. Staff isolation arms keep failing closed.
   // Not for a hung or removed GPU: the classic encoder runs on it too.
   if (d3d_ && !abandon_on_release_ &&
+      !(high_level_ && hr == MF_E_INVALIDMEDIATYPE) &&
       livekit::screen_encoder_mode().load(std::memory_order_relaxed) == 0)
     retry_in_memory_.store(true, std::memory_order_relaxed);
   // Stop the capturer sending textures now rather than after the adapter
@@ -1292,8 +1364,10 @@ bool MftH264EncoderImpl::EnableD3DInput() {
     livekit::mft_d3d_stage(3, static_cast<uint32_t>(E_FAIL));
     return false;
   }
-  if (adapter_desc.VendorId != kAmdVendorId &&
-      !livekit::d3d_input_any_vendor().load(std::memory_order_relaxed)) {
+  if ((adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+      !TextureVendorAllowed(adapter_desc.VendorId) ||
+      (vendor_ == Vendor::kIntel && adapter_desc.VendorId != kIntelVendorId) ||
+      (vendor_ == Vendor::kAmd && adapter_desc.VendorId != kAmdVendorId)) {
     livekit::mft_d3d_stage(3, adapter_desc.VendorId);
     return false;
   }
@@ -1405,6 +1479,9 @@ int32_t MftH264EncoderImpl::TextureInputFailed(const char* operation,
                       << std::hex << hr << std::dec
                       << "; taking frames from memory from here on";
   livekit::mft_d3d_stage(11, static_cast<uint32_t>(hr));
+  livekit::d3d_input_failed_hr().store(static_cast<uint32_t>(hr),
+                                       std::memory_order_relaxed);
+  livekit::d3d_input_failed().store(d3d_->luid, std::memory_order_relaxed);
   WithdrawTextureInput();
   return kSkipFrame;
 }
@@ -1484,7 +1561,9 @@ int32_t MftH264EncoderImpl::TextureSample(
   }
   d3d.context->CopySubresourceRegion(target.Get(), subresource, 0, 0, 0,
                                      opened->texture.Get(), 0, nullptr);
-  opened->mutex->ReleaseSync(0);
+  const HRESULT released = opened->mutex->ReleaseSync(0);
+  if (released != S_OK)
+    return TextureInputFailed("release shared texture", released);
   return WEBRTC_VIDEO_CODEC_OK;
 }
 
@@ -1834,7 +1913,8 @@ int32_t MftH264EncoderImpl::EncodeFrame(
     const DWORD chroma_size = width_ * (height_ / 2);
     const DWORD nv12_size = luma_size + chroma_size;
     Microsoft::WRL::ComPtr<IMFMediaBuffer> input_buffer;
-    hr = MFCreateMemoryBuffer(nv12_size, input_buffer.GetAddressOf());
+    hr = input_pool_ ? input_pool_->Acquire(input_buffer.GetAddressOf())
+                     : MFCreateMemoryBuffer(nv12_size, input_buffer.GetAddressOf());
     if (FAILED(hr))
       return RuntimeFailure("allocate input buffer", hr);
 
@@ -2022,6 +2102,13 @@ int32_t MftH264EncoderImpl::ProcessEncodedOutput(
         GUID subtype = {};
         if (SUCCEEDED(new_output_type->GetGUID(MF_MT_SUBTYPE, &subtype)) &&
             subtype == MFVideoFormat_H264) {
+          UINT32 profile = 0;
+          if (high_level_ &&
+              (FAILED(new_output_type->GetUINT32(MF_MT_MPEG2_PROFILE, &profile)) ||
+               profile != eAVEncH264VProfile_ConstrainedHigh)) {
+            ++type_index;
+            continue;
+          }
           std::vector<uint8_t> new_header;
           UINT32 header_size = 0;
           if (SUCCEEDED(new_output_type->GetBlobSize(
@@ -2038,6 +2125,12 @@ int32_t MftH264EncoderImpl::ProcessEncodedOutput(
               new_header.clear();
             }
           }
+          if (high_level_ && !new_header.empty() &&
+              !livekit::CheckConstrainedHigh(new_header.data(), new_header.size(),
+                                             high_level_, true)) {
+            ++type_index;
+            continue;
+          }
           hr = transform_->SetOutputType(output_stream_id_, new_output_type.Get(), 0);
           if (FAILED(hr)) {
             ++type_index;
@@ -2052,9 +2145,9 @@ int32_t MftH264EncoderImpl::ProcessEncodedOutput(
       if (!output_type_set) {
         // Preserve the old compatibility path, but do not pretend success
         // when it fails or retain a header from a rejected media type.
-        if (!ConfigureOutputType())
-          return RuntimeFailure("negotiate changed output type", MF_E_INVALIDMEDIATYPE);
         sequence_header_.clear();
+        if (high_level_ || !ConfigureOutputType())
+          return RuntimeFailure("negotiate changed output type", MF_E_INVALIDMEDIATYPE);
       }
       if (sequence_header_.empty()) {
         RTC_LOG(LS_WARNING)
@@ -2167,6 +2260,8 @@ int32_t MftH264EncoderImpl::ProcessEncodedOutput(
     auto nalu_indices =
         H264::FindNaluIndices(MakeArrayView(data, data_length));
     for (const auto& nalu : nalu_indices) {
+      if (!nalu.payload_size)
+        continue;
       H264::NaluType nalu_type =
           H264::ParseNaluType(data[nalu.payload_start_offset]);
       if (nalu_type == H264::kIdr) {
@@ -2201,6 +2296,9 @@ int32_t MftH264EncoderImpl::ProcessEncodedOutput(
     }
     result_buffer->Unlock();
 
+    if (high_level_ && !livekit::CheckConstrainedHigh(
+            encoded_image_.data(), encoded_image_.size(), high_level_, false))
+      return RuntimeFailure("invalid Constrained High output", MF_E_INVALIDMEDIATYPE);
     h264_bitstream_parser_.ParseBitstream(encoded_image_);
     encoded_image_.qp_ =
         h264_bitstream_parser_.GetLastSliceQp().value_or(-1);
@@ -2250,7 +2348,10 @@ VideoEncoder::EncoderInfo MftH264EncoderImpl::GetEncoderInfo() const {
   // otherwise WebRTC maps them to the preferred formats below first.
   info.supports_native_handle =
       texture_input_on_.load(std::memory_order_relaxed);
-  info.implementation_name = encoder_name_;
+  {
+    std::lock_guard<std::mutex> lock(name_mutex_);
+    info.implementation_name = encoder_name_;
+  }
   info.scaling_settings = VideoEncoder::ScalingSettings::kOff;
   info.is_hardware_accelerated = true;
   info.supports_simulcast = false;

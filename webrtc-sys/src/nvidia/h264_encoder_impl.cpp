@@ -1,5 +1,7 @@
 #include <chrono>
 
+#include "../screen_h264.h"
+#include "../screen_h264_bitstream.h"
 #include "livekit/nvenc_timing.h"
 #include "nvenc_live_rates.h"
 #include "h264_encoder_impl.h"
@@ -53,7 +55,7 @@ class NvencPacket : public EncodedImageBufferInterface {
 #if defined(_WIN32)
 // A timed-out driver can also block in release. Do not keep opening
 // sessions on that driver (or accumulating abandoned sessions).
-std::atomic<bool> nvenc_wait_failed{false};
+using livekit::nvenc_wait_failed;
 constexpr UINT kNvidiaVendorId = 0x10DE;
 // Shared textures stay open across frames; the capturer's ring is smaller.
 constexpr size_t kOpenedTextureCache = 8;
@@ -230,6 +232,10 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
     ReportError();
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
   }
+  if (profile_ == H264Profile::kProfileConstrainedHigh &&
+      (inst->mode != VideoCodecMode::kScreensharing ||
+       !livekit::ScreenHighEnabled()))
+    return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
 
   int32_t release_ret = Release();
   if (release_ret != WEBRTC_VIDEO_CODEC_OK) {
@@ -293,13 +299,17 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
     d3d_ = OpenD3DInput();
   if (d3d_) {
     started = StartEncoder(true);
-    if (started) {
+    if (started &&
+        livekit::d3d_input_requested().load(std::memory_order_relaxed) ==
+            d3d_->luid) {
       texture_input_.store(true, std::memory_order_relaxed);
       livekit::d3d_input_publish(instance_id_, d3d_->luid);
-    } else {
+    } else if (!started) {
       // Not tried on this adapter again until the app restarts, so a driver
       // that refuses it does not cost every later share a failed start.
-      livekit::d3d_input_failed().store(d3d_->luid, std::memory_order_relaxed);
+      // An unsupported experimental profile says nothing about Baseline.
+      if (profile_ != H264Profile::kProfileConstrainedHigh)
+        livekit::d3d_input_failed().store(d3d_->luid, std::memory_order_relaxed);
       d3d_.reset();
     }
   }
@@ -351,6 +361,16 @@ bool NvidiaH264EncoderImpl::StartEncoder(bool d3d11) {
     }
     ConfigureEncodeParams();
     encoder_->CreateEncoder(&nv_initialize_params_);
+    if (profile_ == H264Profile::kProfileConstrainedHigh) {
+      std::vector<uint8_t> header;
+      encoder_->GetSequenceParams(header);
+      if (!livekit::CheckConstrainedHigh(header.data(), header.size(),
+                                         static_cast<uint8_t>(level_), true)) {
+        RTC_LOG(LS_ERROR) << "NVENC did not negotiate Constrained High";
+        encoder_.reset();
+        return false;
+      }
+    }
   } catch (const NVENCException& e) {
     // todo: If Encoder initialization fails, need to notify for Managed side.
     RTC_LOG(LS_ERROR) << "Failed Initialize NvEncoder"
@@ -385,6 +405,7 @@ void NvidiaH264EncoderImpl::ConfigureEncodeParams() {
   nv_encode_config_.profileGUID = nv_profile_guid_;
   nv_encode_config_.gopLength = NVENC_INFINITE_GOPLENGTH;
   nv_encode_config_.frameIntervalP = 1;  // no B-frames (realtime)
+  nv_encode_config_.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
   nv_encode_config_.encodeCodecConfig.h264Config.level = nv_enc_level_;
   nv_encode_config_.encodeCodecConfig.h264Config.idrPeriod =
       NVENC_INFINITE_GOPLENGTH;
@@ -512,6 +533,14 @@ int32_t NvidiaH264EncoderImpl::Release() {
 #if defined(_WIN32)
   texture_input_.store(false, std::memory_order_relaxed);
   livekit::d3d_input_withdraw(instance_id_);
+  if (encoder_ && runtime_failed_ &&
+      nvenc_wait_failed.load(std::memory_order_acquire)) {
+    // The driver already timed out or lost the device. As below, retain the
+    // outstanding resources, without trying to submit EOS on that driver.
+    static_cast<void>(encoder_.release());
+    static_cast<void>(d3d_.release());
+    RTC_LOG(LS_ERROR) << "NVENC unavailable until restart";
+  }
 #endif
   if (encoder_) {
     // Drain before teardown. With a non-zero output delay the encoder is
@@ -669,7 +698,9 @@ int32_t NvidiaH264EncoderImpl::CopyTexture(
   }
   d3d.context->CopySubresourceRegion(target, 0, 0, 0, 0,
                                      opened->texture.Get(), 0, nullptr);
-  opened->mutex->ReleaseSync(0);
+  const HRESULT released = opened->mutex->ReleaseSync(0);
+  if (released != S_OK)
+    return TextureInputFailed("release shared texture", released);
   return WEBRTC_VIDEO_CODEC_OK;
 }
 
@@ -730,7 +761,8 @@ int32_t NvidiaH264EncoderImpl::RuntimeFailure() {
 #if defined(_WIN32)
   texture_input_.store(false, std::memory_order_relaxed);
   livekit::d3d_input_withdraw(instance_id_);
-  if (encoder_->CompletionFailed())
+  if (encoder_->CompletionFailed() ||
+      (d3d_ && d3d_->device->GetDeviceRemovedReason() != S_OK))
     nvenc_wait_failed.store(true, std::memory_order_release);
 #endif
   // Only this status requests the existing WebRTC software wrapper.
@@ -778,6 +810,8 @@ int32_t NvidiaH264EncoderImpl::Encode(
       d3d_ && texture_input_.load(std::memory_order_relaxed)
           ? livekit_ffi::D3D11TextureBuffer::From(vfb)
           : nullptr;
+  if (texture_frame && texture_frame->adapter_luid() != d3d_->luid)
+    texture_frame = nullptr;
   const bool on_gpu = texture_frame != nullptr;
 #else
   const bool on_gpu = false;
@@ -978,6 +1012,12 @@ int32_t NvidiaH264EncoderImpl::Encode(
 int32_t NvidiaH264EncoderImpl::ProcessEncodedFrame(
     std::vector<uint8_t>& packet,
     const PendingFrame& meta) {
+  if (profile_ == H264Profile::kProfileConstrainedHigh &&
+      !livekit::CheckConstrainedHigh(packet.data(), packet.size(),
+                                     static_cast<uint8_t>(level_), false)) {
+    RTC_LOG(LS_ERROR) << "NVENC output violated Constrained High";
+    return RuntimeFailure();
+  }
   encoded_image_._encodedWidth = encoder_->GetEncodeWidth();
   encoded_image_._encodedHeight = encoder_->GetEncodeHeight();
   encoded_image_.SetRtpTimestamp(meta.rtp_timestamp);

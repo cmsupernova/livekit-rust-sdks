@@ -78,6 +78,43 @@ impl RtpSender {
             .map_err(|e| unsafe { sys_err::ffi::RtcError::from(e.what()).into() })
     }
 
+    pub fn update_encoding_limits(
+        &self,
+        mut update: impl FnMut(&str, usize, &mut bool, &mut Option<i32>),
+    ) -> Result<(), RtcError> {
+        // Read the negotiated encodings, then apply only their limits to
+        // native parameters. A full bridge round-trip loses native fields.
+        let mut params = self.sys_handle.get_parameters();
+        let count = params.encodings.len();
+        if count == 0 || params.encodings.iter().any(|e| !e.has_ssrc) {
+            return Err(RtcError {
+                error_type: RtcErrorType::InvalidState,
+                message: "sender has no negotiated encodings".into(),
+            });
+        }
+        let mut changed = false;
+        for encoding in &mut params.encodings {
+            let old_active = encoding.active;
+            let old_limit = encoding.has_max_bitrate_bps.then_some(encoding.max_bitrate_bps);
+            let mut limit = old_limit;
+            update(&encoding.rid, count, &mut encoding.active, &mut limit);
+            if encoding.active != old_active || limit != old_limit {
+                changed = true;
+                encoding.has_max_bitrate_bps = limit.is_some();
+                encoding.max_bitrate_bps = limit.unwrap_or_default();
+            }
+        }
+        if changed && !self.sys_handle.set_encoding_limits(&params.encodings)
+            .map_err(|e| unsafe { RtcError::from(sys_err::ffi::RtcError::from(e.what())) })?
+        {
+            return Err(RtcError {
+                error_type: RtcErrorType::InvalidState,
+                message: "sender encodings changed during update".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn set_degradation_preference(
         &self,
         preference: Option<DegradationPreference>,

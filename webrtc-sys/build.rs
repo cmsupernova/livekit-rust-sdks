@@ -17,6 +17,9 @@ use std::path::PathBuf;
 use std::{env, path, process::Command};
 
 fn main() {
+    // Direct dependents can gate the companion Room and codec APIs without
+    // guessing a git revision or relying on the upstream package version.
+    println!("cargo:stream_sdk=1");
     if env::var("DOCS_RS").is_ok() {
         return;
     }
@@ -239,6 +242,15 @@ fn main() {
             let x86 = target_arch == "x86_64" || target_arch == "i686";
             let arm = target_arch == "aarch64" || target_arch.contains("arm");
 
+            // Independent of the libva encoder. The decoder checks for system
+            // FFmpeg headers and resolves the matching shared library at runtime.
+            if target_arch == "x86_64" {
+                builder
+                    .file("src/vaapi/h264_decoder.cpp")
+                    .define("LIVEKIT_LINUX_VAAPI_DECODER", None);
+                println!("cargo:rerun-if-changed=src/vaapi/h264_decoder.h");
+            }
+
             if x86 {
                 if let Some(libva_include) = pkg_config::get_variable("libva", "includedir").ok() {
                     // Do not use pkg_config::probe_library because libva is dlopened
@@ -375,6 +387,9 @@ fn main() {
     builder.warnings(false).compile("webrtcsys-cxx");
 
     println!("cargo:rerun-if-changed=src/nvidia/nvenc_live_rates.h");
+    println!("cargo:rerun-if-changed=src/screen_h264.h");
+    println!("cargo:rerun-if-changed=src/screen_h264_bitstream.h");
+    println!("cargo:rerun-if-changed=src/mft/mft_input_pool.h");
     println!("cargo:rerun-if-changed=src/vaapi/vaapi_i420_upload.h");
     for entry in glob::glob("./src/**/*.cpp").unwrap() {
         println!("cargo:rerun-if-changed={}", entry.unwrap().display());

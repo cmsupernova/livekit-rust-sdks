@@ -70,6 +70,8 @@ class RtpSender {
 
   void set_encoding_max_bitrate(bool has_value, int32_t bitrate_bps) const;
 
+  bool set_encoding_limits(const rust::Vec<RtpEncodingParameters>& limits) const;
+
   webrtc::scoped_refptr<webrtc::RtpSenderInterface> rtc_sender() const {
     return sender_;
   }
