@@ -34,9 +34,52 @@ use crate::{audio_frame::AudioFrame, audio_track::RtcAudioTrack};
 type TimedFrame = (Instant, AudioFrame<'static>);
 
 pub struct NativeAudioStream {
-    native_sink: SharedPtr<sys_at::ffi::NativeAudioSink>,
-    audio_track: RtcAudioTrack,
+    tap: NativeAudioTap,
     frame_queue: Arc<AudioFrameQueue>,
+}
+
+/// A decoded PCM sink for hosts with their own bounded playout queue.
+/// Delivery runs on WebRTC's audio thread. The receiver must never wait,
+/// panic, call back into WebRTC, or drop the tap from inside the callback.
+/// Keep the tap on the control thread. Dropping it detaches the sink.
+pub struct NativeAudioTap {
+    native_sink: Option<SharedPtr<sys_at::ffi::NativeAudioSink>>,
+    audio_track: RtcAudioTrack,
+}
+
+impl NativeAudioTap {
+    /// Frames carry the sink arrival time. Recycle owned PCM with the supplied
+    /// pool after rendering. No SDK queue or async wakeup is involved.
+    pub fn new(
+        audio_track: RtcAudioTrack,
+        sample_rate: i32,
+        num_channels: i32,
+        pool: Option<AudioBufferPool>,
+        receive: impl Fn(Instant, AudioFrame<'static>) + Send + Sync + 'static,
+    ) -> Self {
+        let observer = AudioTrackObserver { receive, pool };
+        let native_sink = sys_at::ffi::new_native_audio_sink(
+            Box::new(sys_at::AudioSinkWrapper::new(Arc::new(observer))),
+            sample_rate,
+            num_channels,
+        );
+        let audio = unsafe { sys_at::ffi::media_to_audio(audio_track.sys_handle()) };
+        audio.add_sink(&native_sink);
+        Self { native_sink: Some(native_sink), audio_track }
+    }
+
+    fn close(&mut self) {
+        if let Some(sink) = self.native_sink.take() {
+            let audio = unsafe { sys_at::ffi::media_to_audio(self.audio_track.sys_handle()) };
+            audio.remove_sink(&sink);
+        }
+    }
+}
+
+impl Drop for NativeAudioTap {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl NativeAudioStream {
@@ -57,21 +100,19 @@ impl NativeAudioStream {
         pool: Option<AudioBufferPool>,
     ) -> Self {
         let frame_queue = Arc::new(AudioFrameQueue::new(queue_size_frames));
-        let observer = Arc::new(AudioTrackObserver { frame_queue: frame_queue.clone(), pool });
-        let native_sink = sys_at::ffi::new_native_audio_sink(
-            Box::new(sys_at::AudioSinkWrapper::new(observer.clone())),
+        let queue = frame_queue.clone();
+        let tap = NativeAudioTap::new(
+            audio_track,
             sample_rate,
             num_channels,
+            pool,
+            move |at, frame| queue.push((at, frame)),
         );
-
-        let audio = unsafe { sys_at::ffi::media_to_audio(audio_track.sys_handle()) };
-        audio.add_sink(&native_sink);
-
-        Self { native_sink, audio_track, frame_queue }
+        Self { tap, frame_queue }
     }
 
     pub fn track(&self) -> RtcAudioTrack {
-        self.audio_track.clone()
+        self.tap.audio_track.clone()
     }
 
     pub async fn next_with_timestamp(&mut self) -> Option<TimedFrame> {
@@ -83,9 +124,7 @@ impl NativeAudioStream {
     }
 
     pub fn close(&mut self) {
-        let audio = unsafe { sys_at::ffi::media_to_audio(self.audio_track.sys_handle()) };
-        audio.remove_sink(&self.native_sink);
-
+        self.tap.close();
         self.frame_queue.close();
     }
 }
@@ -142,14 +181,14 @@ impl AudioBufferPool {
     }
 }
 
-pub struct AudioTrackObserver {
+struct AudioTrackObserver<F> {
     pool: Option<AudioBufferPool>,
-    frame_queue: Arc<AudioFrameQueue>,
+    receive: F,
 }
 
-impl sys_at::AudioSink for AudioTrackObserver {
+impl<F: Fn(Instant, AudioFrame<'static>) + Send + Sync> sys_at::AudioSink for AudioTrackObserver<F> {
     fn on_data(&self, data: &[i16], sample_rate: i32, nb_channels: usize, nb_frames: usize) {
-        self.frame_queue.push((
+        (self.receive)(
             Instant::now(),
             AudioFrame {
                 data: self
@@ -161,7 +200,7 @@ impl sys_at::AudioSink for AudioTrackObserver {
                 num_channels: nb_channels as u32,
                 samples_per_channel: nb_frames as u32,
             },
-        ));
+        );
     }
 }
 
@@ -309,6 +348,28 @@ mod tests {
 
     use super::AudioFrameQueue;
     use crate::audio_frame::AudioFrame;
+
+    #[test]
+    fn direct_tap_delivers_owned_timestamped_pcm_without_polling() {
+        use super::sys_at::AudioSink;
+        let pool = super::AudioBufferPool::new(1, 4);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let observer = super::AudioTrackObserver {
+            pool: Some(pool.clone()),
+            receive: move |at, frame| tx.try_send((at, frame)).unwrap(),
+        };
+        let before = std::time::Instant::now();
+        observer.on_data(&[1, 2, 3, 4], 48000, 2, 2);
+        let (at, frame) = rx.try_recv().unwrap();
+        assert!(at >= before && at <= std::time::Instant::now());
+        assert_eq!((frame.sample_rate, frame.num_channels, frame.samples_per_channel), (48000, 2, 2));
+        assert_eq!(&*frame.data, &[1, 2, 3, 4]);
+        let pcm = frame.data.into_owned();
+        let ptr = pcm.as_ptr();
+        pool.recycle(pcm);
+        observer.on_data(&[5; 4], 48000, 2, 2);
+        assert_eq!(rx.try_recv().unwrap().1.data.as_ptr(), ptr);
+    }
 
     #[test]
     fn pcm_pool_reuses_only_matching_storage_and_never_waits() {

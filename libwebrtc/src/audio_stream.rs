@@ -26,7 +26,7 @@ pub mod native {
     use livekit_runtime::Stream;
 
     use super::stream_imp;
-    pub use super::stream_imp::AudioBufferPool;
+    pub use super::stream_imp::{AudioBufferPool, NativeAudioTap};
     use crate::{audio_frame::AudioFrame, audio_track::RtcAudioTrack};
 
     const DEFAULT_QUEUE_SIZE_FRAMES: usize = 10;
