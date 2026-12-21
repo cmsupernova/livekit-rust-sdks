@@ -16,6 +16,9 @@
 
 #include "livekit/peer_connection_factory.h"
 #include "livekit/hybrid_ice.h"
+#ifdef LK_DEEP_PLC
+#include "livekit/deep_plc.h"
+#endif
 
 #include <memory>
 #include <utility>
@@ -94,7 +97,11 @@ PeerConnectionFactory::PeerConnectionFactory(
   dependencies.video_decoder_factory =
       std::move(std::make_unique<livekit_ffi::VideoDecoderFactory>());
   dependencies.audio_encoder_factory = webrtc::CreateBuiltinAudioEncoderFactory();
+#ifdef LK_DEEP_PLC
+  dependencies.audio_decoder_factory = CreateVoiceDecoderFactory();
+#else
   dependencies.audio_decoder_factory = webrtc::CreateBuiltinAudioDecoderFactory();
+#endif
   dependencies.audio_processing_builder = std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
 
   webrtc::EnableMedia(dependencies);

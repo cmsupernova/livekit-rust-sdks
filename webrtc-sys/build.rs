@@ -16,6 +16,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::{env, path, process::Command};
 
+#[cfg(feature = "deep-plc")]
+#[path = "deep_plc/build.rs"]
+mod deep_plc;
+
 fn main() {
     // Direct dependents can gate the companion Room and codec APIs without
     // guessing a git revision or relying on the upstream package version.
@@ -105,6 +109,19 @@ fn main() {
 
     if is_desktop {
         builder.file("src/desktop_capturer.cpp");
+    }
+
+    #[cfg(feature = "deep-plc")]
+    if is_desktop {
+        builder
+            .include(deep_plc::compile())
+            .define("LK_DEEP_PLC", None)
+            .file("src/deep_plc.cpp");
+        if cfg!(feature = "deep-plc-selftest") {
+            builder
+                .define("LK_DEEP_PLC_SELFTEST", None)
+                .file("src/deep_plc_selftest.cpp");
+        }
     }
 
     let webrtc_dir = webrtc_sys_build::webrtc_dir();

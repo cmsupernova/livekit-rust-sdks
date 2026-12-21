@@ -8732,9 +8732,13 @@ dependencies = [
  "cxx",
  "cxx-build",
  "env_logger 0.11.10",
+ "flate2",
  "glob",
  "log",
  "pkg-config",
+ "reqwest",
+ "sha2",
+ "tar",
  "webrtc-sys-build",
 ]
 
