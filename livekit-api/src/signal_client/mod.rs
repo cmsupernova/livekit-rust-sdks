@@ -16,7 +16,7 @@ use std::{
     borrow::Cow,
     fmt::Debug,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -133,6 +133,8 @@ struct SignalInner {
     options: SignalOptions,
     join_response: proto::JoinResponse,
     request_id: AtomicU32,
+    /// Server time of the last pong from a live transport, or zero before the first.
+    last_pong_timestamp: AtomicI64,
     /// Tracks whether single PC mode is active (v1 path succeeded)
     single_pc_mode_active: bool,
 }
@@ -372,6 +374,7 @@ impl SignalInner {
             url: url.to_string(),
             join_response: join_response.clone(),
             request_id: AtomicU32::new(1),
+            last_pong_timestamp: AtomicI64::new(0),
             single_pc_mode_active,
         });
 
@@ -422,25 +425,50 @@ impl SignalInner {
         self.reconnecting.store(true, Ordering::Release);
         scopeguard::defer!(self.reconnecting.store(false, Ordering::Release));
 
-        let sid = &self.join_response.participant.as_ref().unwrap().sid;
         let token = self.token.lock().clone();
-
-        // Use the same path that succeeded during initial connection
-        // For reconnects: reconnect=true, participant_sid=sid
-        // For v1 path: reconnect and sid are encoded in the join_request protobuf
-        // For v0 path: reconnect and sid are added as separate query parameters
-        let lk_url =
-            get_livekit_url(&self.url, &self.options, self.single_pc_mode_active, true, None, sid)
-                .unwrap();
-
         let (new_stream, mut events) =
-            SignalStream::connect(lk_url, &token, self.options.connect_timeout).await?;
+            SignalStream::connect(self.resume_url(), &token, self.options.connect_timeout).await?;
         let reconnect_response = get_reconnect_response(&mut events).await?;
         *stream = Some(new_stream);
 
         drop(stream);
         self.flush_queue().await;
         Ok((reconnect_response, events))
+    }
+
+    /// The URL that resumes this session.
+    fn resume_url(&self) -> url::Url {
+        let sid = &self.join_response.participant.as_ref().unwrap().sid;
+
+        // Use the same path that succeeded during initial connection
+        // For reconnects: reconnect=true, participant_sid=sid
+        // For v1 path: reconnect and sid are encoded in the join_request protobuf
+        // For v0 path: reconnect and sid are added as separate query parameters
+        let mut lk_url =
+            get_livekit_url(&self.url, &self.options, self.single_pc_mode_active, true, None, sid)
+                .unwrap();
+
+        // The server replays the participant disconnects this client missed since then
+        // (upstream #1804, livekit/livekit#5291); older servers ignore the parameter.
+        // The v1 path carries it in JoinRequest, a field this fork's protocol lacks.
+        let last_pong = self.last_pong_timestamp.load(Ordering::Relaxed);
+        if last_pong != 0 && !self.single_pc_mode_active {
+            lk_url.query_pairs_mut().append_pair("last_pong_timestamp", &last_pong.to_string());
+        }
+        lk_url
+    }
+
+    /// Record the server time of a pong, but only while the transport is live.
+    async fn record_pong(&self, timestamp: i64) {
+        // Checked first: a restart holds the write lock until the new link is up.
+        if self.reconnecting.load(Ordering::Acquire) {
+            return;
+        }
+        // The read guard is held across the store, so a close cannot land in between.
+        let stream = self.stream.read().await;
+        if stream.is_some() {
+            self.last_pong_timestamp.store(timestamp, Ordering::Relaxed);
+        }
     }
 
     /// Close the connection
@@ -519,6 +547,7 @@ async fn signal_task(
                             *inner.token.lock() = token.clone();
                         }
                         proto::signal_response::Message::PongResp(ref pong) => {
+                            inner.record_pong(pong.timestamp).await;
                             // Reset the ping_timeout if we received a pong
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
@@ -944,6 +973,7 @@ mod tests {
                 ..Default::default()
             },
             request_id: AtomicU32::new(1),
+            last_pong_timestamp: AtomicI64::new(0),
             single_pc_mode_active: false,
         });
         // Held open, so the task can only end by being stopped.
@@ -961,5 +991,70 @@ mod tests {
         })
         .await
         .expect("the signal task kept a dropped client's internals alive");
+    }
+
+    #[cfg(feature = "signal-client-tokio")]
+    fn session_with(stream: Option<SignalStream>, single_pc_mode_active: bool) -> Arc<SignalInner> {
+        Arc::new(SignalInner {
+            stream: AsyncRwLock::new(stream),
+            token: Mutex::new(String::new()),
+            reconnecting: AtomicBool::new(false),
+            queue: AsyncMutex::new(Vec::new()),
+            url: "ws://localhost:7880".into(),
+            options: SignalOptions::default(),
+            join_response: proto::JoinResponse {
+                participant: Some(proto::ParticipantInfo {
+                    sid: "PA_test".into(),
+                    ..Default::default()
+                }),
+                ping_interval: 60,
+                ping_timeout: 60,
+                ..Default::default()
+            },
+            request_id: AtomicU32::new(1),
+            last_pong_timestamp: AtomicI64::new(0),
+            single_pc_mode_active,
+        })
+    }
+
+    /// Runs the signal task over one pong, then returns the resume URL.
+    #[cfg(feature = "signal-client-tokio")]
+    async fn resume_url_after_pong(inner: Arc<SignalInner>) -> String {
+        let (stream_tx, stream_events) = mpsc::unbounded_channel();
+        let (emitter, mut events) = mpsc::unbounded_channel();
+        let _task = spawn_signal_task(inner.clone(), emitter, stream_events);
+        let pong = proto::Pong { timestamp: 2000, ..Default::default() };
+        stream_tx.send(Box::new(proto::signal_response::Message::PongResp(pong))).unwrap();
+        // Forwarded after it was recorded.
+        assert!(matches!(events.recv().await, Some(SignalEvent::Message(_))));
+        inner.resume_url().to_string()
+    }
+
+    /// The signal task records the server time of a pong, and a resume sends it (upstream #1804).
+    #[cfg(feature = "signal-client-tokio")]
+    #[tokio::test]
+    async fn a_resume_sends_the_time_of_the_last_pong() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/rtc", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(socket).await.unwrap()
+        });
+        let connect = || SignalStream::connect(url.parse().unwrap(), "", Duration::from_secs(5));
+        let (stream, _events) = connect().await.unwrap();
+        let _server = server.await.unwrap();
+
+        let inner = session_with(Some(stream), false);
+        assert!(!inner.resume_url().as_str().contains("last_pong_timestamp"));
+        let url = resume_url_after_pong(inner).await;
+        assert!(url.contains("reconnect=1&sid=PA_test&last_pong_timestamp=2000"), "got {url}");
+    }
+
+    /// A pong that arrives after the transport was given up does not count.
+    #[cfg(feature = "signal-client-tokio")]
+    #[tokio::test]
+    async fn a_pong_without_a_live_transport_is_ignored() {
+        let url = resume_url_after_pong(session_with(None, false)).await;
+        assert!(!url.contains("last_pong_timestamp"), "got {url}");
     }
 }
