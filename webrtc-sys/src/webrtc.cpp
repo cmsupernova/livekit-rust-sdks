@@ -155,7 +155,9 @@ std::shared_ptr<VideoTrack> RtcRuntime::get_or_create_video_track(
 LogSink::LogSink(
     rust::Fn<void(rust::String message, LoggingSeverity severity)> fnc)
     : fnc_(fnc) {
-  webrtc::LogMessage::AddLogToStream(this, webrtc::LoggingSeverity::LS_VERBOSE);
+  // Not LS_VERBOSE: at that level dcSCTP hex-dumps every SCTP packet
+  // (TextPcapPacketObserver), which costs most of the network thread.
+  webrtc::LogMessage::AddLogToStream(this, webrtc::LoggingSeverity::LS_INFO);
 }
 
 LogSink::~LogSink() {
