@@ -1135,8 +1135,11 @@ int32_t MftH264EncoderImpl::InitEncodeCandidate(const VideoCodec* inst,
   if (!CreateMftEncoder(candidate_index, candidate_count, texture_adapter))
     return WEBRTC_VIDEO_CODEC_ERROR;
 
+  // The guided AMD comparison keeps production's resolution, bitrate and
+  // fallback chain. The older isolation arm still requires an async MFT.
   const bool event_driven =
-      livekit::screen_encoder_mode().load(std::memory_order_relaxed) == 5;
+      livekit::screen_encoder_mode().load(std::memory_order_relaxed) == 5 ||
+      ((experiments_ & 64u) && vendor_ == Vendor::kAmd && is_async_);
   if (event_driven &&
       (!is_async_ || codec_.mode != VideoCodecMode::kScreensharing)) {
     // An isolation run must never silently compare polling against polling.
@@ -1209,6 +1212,8 @@ int32_t MftH264EncoderImpl::InitEncodeCandidate(const VideoCodec* inst,
       RuntimeFailure("start event pump", hr);
       return WEBRTC_VIDEO_CODEC_ERROR;
     }
+    std::lock_guard<std::mutex> lock(name_mutex_);
+    encoder_name_ += " (events)";
   }
   return WEBRTC_VIDEO_CODEC_OK;
 }

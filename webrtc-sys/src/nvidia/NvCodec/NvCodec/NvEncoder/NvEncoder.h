@@ -148,6 +148,16 @@ class NvEncoder {
   /// and the packet is still owed.
   int32_t GetSubmittedFrameCount() const { return m_iToSend; }
   bool CompletionFailed() const { return m_completionFailed; }
+#if defined(_WIN32)
+  // Four allocated slots, at most two live pictures. Poll the oldest
+  // completion on the same queue that owns the DirectX device.
+  bool EnableReadyOutput();
+  void ResumeImmediateOutput() {
+    m_readyOutput = false;
+    m_nOutputDelay = 0;
+  }
+  void TakeReady(std::vector<std::vector<uint8_t>>& packets, bool expired);
+#endif
 
   /**
    *  @brief  This function to flush the encoder queue.
@@ -432,7 +442,7 @@ class NvEncoder {
    */
   void GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR>& vOutputBuffer,
                         std::vector<std::vector<uint8_t>>& vPacket,
-                        bool bOutputDelay);
+                        bool bOutputDelay, bool readyOnly = false, bool expired = false);
 
   /**
    *  @brief This is a private function which is used to initialize the
@@ -521,6 +531,7 @@ class NvEncoder {
   uint32_t m_nMaxEncodeWidth = 0;
   uint32_t m_nMaxEncodeHeight = 0;
   bool m_completionFailed = false;
+  bool m_readyOutput = false;
   bool m_flushAttempted = false;
   // The base constructor itself can throw after loading the driver.
   struct ModuleCloser {

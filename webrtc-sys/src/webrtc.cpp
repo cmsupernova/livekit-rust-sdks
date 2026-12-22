@@ -298,7 +298,7 @@ uint64_t screen_d3d_input_adapter() {
 }
 
 void screen_set_experiment_flags(uint32_t flags) {
-  livekit::screen_experiment_flags().store(flags & 31u, std::memory_order_relaxed);
+  livekit::screen_experiment_flags().store(flags & 127u, std::memory_order_relaxed);
 }
 
 uint32_t screen_experiment_flags() {

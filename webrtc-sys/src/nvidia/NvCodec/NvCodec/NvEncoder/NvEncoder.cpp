@@ -539,6 +539,7 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>>& vPacket,
 
   if (nvStatus == NV_ENC_SUCCESS || nvStatus == NV_ENC_ERR_NEED_MORE_INPUT) {
     m_iToSend++;
+    if (m_readyOutput) return;
     try {
       GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, true);
     } catch (const NVENCException&) {
@@ -663,13 +664,44 @@ void NvEncoder::EndEncode(std::vector<std::vector<uint8_t>>& vPacket) {
   GetEncodedPacket(m_vBitstreamOutputBuffer, vPacket, false);
 }
 
+#if defined(_WIN32)
+bool NvEncoder::EnableReadyOutput() {
+  m_readyOutput = m_initializeParams.enableEncodeAsync && m_nEncoderBuffer >= 4 &&
+                  m_vpCompletionEvent.size() == static_cast<size_t>(m_nEncoderBuffer);
+  return m_readyOutput;
+}
+
+void NvEncoder::TakeReady(std::vector<std::vector<uint8_t>>& packets,
+                          bool expired) {
+  try {
+    GetEncodedPacket(m_vBitstreamOutputBuffer, packets, false, true, expired);
+  } catch (const NVENCException&) {
+    // A consumed auto-reset event cannot be waited on a second time.
+    m_flushAttempted = true;
+    throw;
+  }
+}
+#endif
+
 void NvEncoder::GetEncodedPacket(std::vector<NV_ENC_OUTPUT_PTR>& vOutputBuffer,
                                  std::vector<std::vector<uint8_t>>& vPacket,
-                                 bool bOutputDelay) {
+                                 bool bOutputDelay, bool readyOnly, bool expired) {
   unsigned i = 0;
   int iEnd = bOutputDelay ? m_iToSend - m_nOutputDelay : m_iToSend;
   for (; m_iGot < iEnd; m_iGot++) {
-    WaitForCompletionEvent(m_iGot % m_nEncoderBuffer);
+#if defined(_WIN32)
+    if (readyOnly) {
+      const DWORD result = WaitForSingleObject(GetCompletionEvent(m_iGot % m_nEncoderBuffer), 0);
+      if (result == WAIT_TIMEOUT && (!expired || i != 0)) return;
+      if (result != WAIT_OBJECT_0) {
+        m_completionFailed = true;
+        NVENC_THROW_ERROR("NVENC ready-output completion failed", NV_ENC_ERR_GENERIC);
+      }
+    } else
+#endif
+    {
+      WaitForCompletionEvent(m_iGot % m_nEncoderBuffer);
+    }
     NV_ENC_LOCK_BITSTREAM lockBitstreamData = {NV_ENC_LOCK_BITSTREAM_VER};
     lockBitstreamData.outputBitstream =
         vOutputBuffer[m_iGot % m_nEncoderBuffer];

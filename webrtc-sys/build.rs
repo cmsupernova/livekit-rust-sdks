@@ -171,6 +171,7 @@ fn main() {
             println!("cargo:rustc-link-lib=dylib=dwmapi");
             println!("cargo:rustc-link-lib=dylib=shcore");
 
+            println!("cargo:screen_amd_events=1");
             println!("cargo:rerun-if-env-changed=CUDA_PATH");
             println!("cargo:rerun-if-env-changed=CUDA_HOME");
 
@@ -205,6 +206,7 @@ fn main() {
                     .flag("/wd4996")
                     .flag("/wd4819");
 
+                println!("cargo:screen_nv_async=1");
                 println!("cargo:rustc-link-search=native={}", cuda_lib_dir.to_str().unwrap());
                 println!("cargo:rustc-link-lib=cuda");
 
