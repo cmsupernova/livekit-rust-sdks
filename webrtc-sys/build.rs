@@ -24,6 +24,8 @@ fn main() {
     // Direct dependents can gate the companion Room and codec APIs without
     // guessing a git revision or relying on the upstream package version.
     println!("cargo:stream_sdk=1");
+    // `CaptureError::Cancelled`: the person closed the system screen picker.
+    println!("cargo:picker_cancel=1");
     if env::var("DOCS_RS").is_ok() {
         return;
     }

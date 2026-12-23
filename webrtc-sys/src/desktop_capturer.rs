@@ -44,6 +44,7 @@ pub mod ffi {
         Success,
         ErrorTemporary,
         ErrorPermanent,
+        ErrorCancelled,
     }
 
     unsafe extern "C++" {
@@ -83,6 +84,8 @@ impl_thread_safety!(ffi::DesktopCapturer, Send + Sync);
 pub enum CaptureError {
     Temporary,
     Permanent,
+    /// The person closed the system picker without choosing anything.
+    Cancelled,
 }
 
 pub trait DesktopCapturerCallback: Send {
@@ -106,6 +109,9 @@ impl DesktopCapturerCallbackWrapper {
             }
             CaptureResult::ErrorPermanent => {
                 self.callback.on_capture_result(Err(CaptureError::Permanent))
+            }
+            CaptureResult::ErrorCancelled => {
+                self.callback.on_capture_result(Err(CaptureError::Cancelled))
             }
             _ => self.callback.on_capture_result(Err(CaptureError::Permanent)),
         }

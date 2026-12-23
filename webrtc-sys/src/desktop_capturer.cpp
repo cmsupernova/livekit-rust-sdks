@@ -16,6 +16,9 @@
 
 #include "livekit/desktop_capturer.h"
 
+#include <chrono>
+#include <thread>
+
 #include "modules/desktop_capture/desktop_capture_options.h"
 
 using SourceList = webrtc::DesktopCapturer::SourceList;
@@ -77,7 +80,23 @@ std::unique_ptr<DesktopCapturer> new_desktop_capturer(
 void DesktopCapturer::start(
     rust::Box<DesktopCapturerCallbackWrapper> callback) {
   this->callback = std::move(callback);
+  if (auto* controller = capturer->GetDelegatedSourceListController()) {
+    picker = Picker::Open;
+    controller->Observe(this);
+  }
   capturer->Start(this);
+}
+
+// The PipeWire capturer marks itself failed just before it reports why, from
+// the portal's thread, so the capture thread can see the failure first. Give
+// the reason a moment, once; a session closed without one counts as settled.
+bool DesktopCapturer::picker_cancelled() {
+  for (int i = 0; i < 20 && picker == Picker::Open; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  Picker open = Picker::Open;
+  picker.compare_exchange_strong(open, Picker::Settled);
+  return picker == Picker::Cancelled;
 }
 
 void DesktopCapturer::OnCaptureResult(
@@ -89,7 +108,8 @@ void DesktopCapturer::OnCaptureResult(
       ret_result = CaptureResult::Success;
       break;
     case webrtc::DesktopCapturer::Result::ERROR_PERMANENT:
-      ret_result = CaptureResult::ErrorPermanent;
+      ret_result = picker_cancelled() ? CaptureResult::ErrorCancelled
+                                      : CaptureResult::ErrorPermanent;
       break;
     case webrtc::DesktopCapturer::Result::ERROR_TEMPORARY:
       ret_result = CaptureResult::ErrorTemporary;

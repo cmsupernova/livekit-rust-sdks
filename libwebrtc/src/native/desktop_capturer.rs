@@ -199,6 +199,7 @@ where
             Err(error) => Err(match error {
                 sys_dc::CaptureError::Temporary => CaptureError::Temporary,
                 sys_dc::CaptureError::Permanent => CaptureError::Permanent,
+                sys_dc::CaptureError::Cancelled => CaptureError::Cancelled,
             }),
         }
     }
@@ -238,4 +239,5 @@ impl CaptureSource {
 pub(crate) enum CaptureError {
     Temporary,
     Permanent,
+    Cancelled,
 }

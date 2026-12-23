@@ -199,6 +199,10 @@ mod test {
                         log::debug!("Error permanent");
                         return;
                     }
+                    Err(CaptureError::Cancelled) => {
+                        log::debug!("Picker cancelled");
+                        return;
+                    }
                 };
 
                 let width = frame.width();
