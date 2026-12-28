@@ -829,6 +829,12 @@ impl Room {
         self.inner.rtc_engine.set_publisher_bitrate(settings)
     }
 
+    /// Limit the configured opening estimate on the next full reconnect
+    /// without modifying the live publisher, ordinary ICE resumes or receivers.
+    pub fn limit_publisher_restart(&self, bps: u32) {
+        self.inner.rtc_engine.limit_publisher_restart(bps);
+    }
+
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<RoomEvent> {
         self.inner.dispatcher.register()
     }

@@ -18,7 +18,7 @@ use livekit_datatrack::backend as dt;
 use livekit_protocol as proto;
 use livekit_runtime::{interval, Interval, JoinHandle, MissedTickBehavior};
 use parking_lot::{RwLock, RwLockReadGuard};
-use std::{borrow::Cow, fmt::Debug, sync::Arc, time::Duration};
+use std::{borrow::Cow, fmt::Debug, sync::Arc, time::{Duration, Instant}};
 use thiserror::Error;
 use tokio::sync::{
     mpsc, oneshot, Mutex as AsyncMutex, Notify, RwLock as AsyncRwLock,
@@ -225,6 +225,25 @@ struct EngineHandle {
     engine_task: Option<(JoinHandle<()>, oneshot::Sender<()>)>,
 }
 
+// Only dedicated publishers that supply hints opt in. Never reset the live
+// estimator or let a hint raise a configured start or change its min/max.
+#[derive(Clone, Copy)]
+struct RestartHint {
+    bps: i32,
+    at: Instant,
+}
+
+impl RestartHint {
+    fn apply(self, settings: &mut libwebrtc::peer_connection::BitrateSettings) {
+        let Some(start) = settings.start_bitrate_bps else { return };
+        let mut limit = start.min(self.bps);
+        if self.at.elapsed() >= Duration::from_secs(30) {
+            limit = limit.min(2_000_000);
+        }
+        settings.start_bitrate_bps = Some(limit.max(settings.min_bitrate_bps.unwrap_or(0)));
+    }
+}
+
 struct EngineInner {
     // Keep a strong reference to LkRuntime to avoid creating a new RtcRuntime or PeerConnection
     // factory accross multiple Rtc sessions
@@ -232,6 +251,7 @@ struct EngineInner {
     lk_runtime: Arc<LkRuntime>,
     engine_tx: EngineEmitter,
     options: EngineOptions,
+    restart_hint: RwLock<Option<RestartHint>>,
 
     close_notifier: Arc<Notify>,
     running_handle: RwLock<EngineHandle>,
@@ -387,6 +407,13 @@ impl RtcEngine {
     pub fn session(&self) -> Arc<RtcSession> {
         self.inner.running_handle.read().session.clone()
     }
+
+    pub(crate) fn limit_publisher_restart(&self, bps: u32) {
+        if bps > 0 {
+            *self.inner.restart_hint.write() =
+                Some(RestartHint { bps: bps.min(i32::MAX as u32) as i32, at: Instant::now() });
+        }
+    }
 }
 
 impl EngineInner {
@@ -423,6 +450,7 @@ impl EngineInner {
                             engine_task: None,
                         }),
                         options,
+                        restart_hint: RwLock::new(None),
                         reconnecting_lock: AsyncRwLock::default(),
                         reconnecting_interval: AsyncMutex::new(reconnect_interval()),
                     });
@@ -881,6 +909,13 @@ impl EngineInner {
             let _ = engine_task.await;
         }
 
+        let mut options = options;
+        if let (Some(settings), Some(hint)) =
+            (options.publisher_bitrate.as_mut(), *self.restart_hint.read())
+        {
+            hint.apply(settings);
+            log::info!("publisher reconnect start bps: {:?}", settings.start_bitrate_bps);
+        }
         let (new_session, join_response, session_events) =
             RtcSession::connect(url, token, options, e2ee_manager).await?;
 
@@ -934,6 +969,26 @@ impl From<livekit_datatrack::api::InternalError> for EngineError {
 mod reconnect_timer_tests {
     use super::*;
     use futures_util::FutureExt;
+
+    #[test]
+    fn restart_hint_can_only_lower_the_seed_and_expires_conservatively() {
+        let original = libwebrtc::peer_connection::BitrateSettings {
+            min_bitrate_bps: Some(300_000),
+            start_bitrate_bps: Some(11_000_000),
+            max_bitrate_bps: Some(22_000_000),
+        };
+        for (bps, expected) in [(100_000, 300_000), (4_000_000, 4_000_000), (15_000_000, 11_000_000)] {
+            let mut settings = original;
+            RestartHint { bps, at: Instant::now() }.apply(&mut settings);
+            assert_eq!(settings.start_bitrate_bps, Some(expected));
+            assert_eq!(settings.max_bitrate_bps, original.max_bitrate_bps);
+            assert_eq!(settings.min_bitrate_bps, original.min_bitrate_bps);
+        }
+        let Some(at) = Instant::now().checked_sub(Duration::from_secs(31)) else { return };
+        let mut settings = original;
+        RestartHint { bps: 8_000_000, at }.apply(&mut settings);
+        assert_eq!(settings.start_bitrate_bps, Some(2_000_000));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn healthy_call_time_does_not_spend_reconnect_retries() {

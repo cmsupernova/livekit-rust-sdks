@@ -259,7 +259,7 @@ int32_t VAAPIH264EncoderWrapper::Encode(
 
   if (livekit::IsScreenHighProfile(profile_) &&
       !livekit::CheckConstrainedHigh(output.data(), output.size(),
-                                     livekit::kScreenHighMaxLevel, false)) {
+                                     livekit::ScreenHighMaxLevel(level_), false)) {
     RTC_LOG(LS_ERROR) << "VAAPI driver did not honor negotiated Constrained High";
     Release();  // Do not deliver dependent frames after a rejected IDR.
     return WEBRTC_VIDEO_CODEC_ERROR;

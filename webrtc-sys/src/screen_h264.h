@@ -14,15 +14,17 @@ namespace livekit {
 //
 // LiveKit server registers H.264 High as profile-level-id=640032 (profile_idc
 // 0x64, profile_iop 0x00) and Pion matches the first two bytes strictly, so
-// offering 640c34 never negotiated. Offer 640034 (High, Level 5.2,
-// level-asymmetry-allowed=1) while still configuring our hardware encoders for
-// Constrained High (progressive, 0 B-frames) and validating the bitstream.
-inline constexpr uint8_t kScreenHighMaxLevel =
-    static_cast<uint8_t>(webrtc::H264Level::kLevel5_2);
+// match its Level 5.0 ceiling. Asymmetry doesn't raise the remote receive
+// limit. A lower negotiated level also bounds every emitted High SPS.
+inline constexpr uint8_t ScreenHighMaxLevel(webrtc::H264Level negotiated) {
+  constexpr auto limit = static_cast<uint8_t>(webrtc::H264Level::kLevel5);
+  const auto level = static_cast<uint8_t>(negotiated);
+  return level < limit ? level : limit;
+}
 
 inline webrtc::SdpVideoFormat ScreenH264Format(bool constrained_high) {
   return webrtc::SdpVideoFormat(
-      "H264", {{"profile-level-id", constrained_high ? "640034" : "42e034"},
+      "H264", {{"profile-level-id", constrained_high ? "640032" : "42e034"},
                {"level-asymmetry-allowed", "1"},
                {"packetization-mode", "1"}});
 }

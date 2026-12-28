@@ -367,7 +367,7 @@ bool NvidiaH264EncoderImpl::StartEncoder(bool d3d11) {
       std::vector<uint8_t> header;
       encoder_->GetSequenceParams(header);
       if (!livekit::CheckConstrainedHigh(header.data(), header.size(),
-                                         livekit::kScreenHighMaxLevel, true)) {
+                                         livekit::ScreenHighMaxLevel(level_), true)) {
         RTC_LOG(LS_ERROR) << "NVENC did not negotiate Constrained High";
         encoder_.reset();
         return false;
@@ -1020,7 +1020,7 @@ int32_t NvidiaH264EncoderImpl::ProcessEncodedFrame(
     const PendingFrame& meta) {
   if (livekit::IsScreenHighProfile(profile_) &&
       !livekit::CheckConstrainedHigh(packet.data(), packet.size(),
-                                     livekit::kScreenHighMaxLevel, false)) {
+                                     livekit::ScreenHighMaxLevel(level_), false)) {
     RTC_LOG(LS_ERROR) << "NVENC output violated Constrained High";
     return RuntimeFailure();
   }

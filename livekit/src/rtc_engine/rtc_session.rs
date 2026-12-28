@@ -75,7 +75,7 @@ pub const RELIABLE_RECEIVED_STATE_TTL: Duration = Duration::from_secs(30);
 pub const PUBLISHER_NEGOTIATION_FREQUENCY: Duration = Duration::from_millis(150);
 pub const INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD: u64 = 2 * 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum NegotiationState {
     Idle,
     InProgress,
@@ -85,7 +85,6 @@ enum NegotiationState {
 struct NegotiationQueue {
     state: Arc<Mutex<NegotiationState>>,
     waker: Arc<Notify>,
-    task_running: AtomicBool,
     waiting_for_answer: AtomicBool,
 }
 
@@ -94,9 +93,28 @@ impl NegotiationQueue {
         Self {
             state: Arc::new(Mutex::new(NegotiationState::Idle)),
             waker: Arc::new(Notify::new()),
-            task_running: AtomicBool::new(false),
             waiting_for_answer: AtomicBool::new(false),
         }
+    }
+
+    // The state lock is also the worker ownership lock. Never publish Idle
+    // before relinquishing ownership, or a racing request can be orphaned.
+    fn request(&self) -> bool {
+        let mut state = self.state.lock();
+        if *state == NegotiationState::Idle {
+            *state = NegotiationState::InProgress;
+            true
+        } else {
+            *state = NegotiationState::PendingRetry;
+            false
+        }
+    }
+
+    fn take_retry(&self) -> bool {
+        let mut state = self.state.lock();
+        let retry = *state == NegotiationState::PendingRetry;
+        *state = if retry { NegotiationState::InProgress } else { NegotiationState::Idle };
+        retry
     }
 }
 
@@ -402,6 +420,14 @@ fn answer_accepts_video(sdp: &str) -> bool {
     }
 
     in_video && section_ok
+}
+
+// LiveKit advertises High Level 5.0. Avoid negotiating a hardware-only
+// profile whose SPS would have to be rejected once capture starts.
+#[cfg(not(target_arch = "wasm32"))]
+fn high_fits_receiver(width: u32, height: u32, fps: f64) -> bool {
+    let blocks = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    blocks > 0 && blocks <= 22_080 && fps > 0.0 && (blocks as f64) * fps <= 589_824.0
 }
 
 /// Fields shared with rtc_task and signal_task
@@ -1710,7 +1736,15 @@ impl SessionInner {
 
             #[cfg(not(target_arch = "wasm32"))]
             let try_high = options.source == crate::room::track::TrackSource::Screenshare
-                && libwebrtc::native::screen_experiment_flags() & 8 != 0;
+                && libwebrtc::native::screen_experiment_flags() & 8 != 0
+                && matches!(&track, LocalTrack::Video(video) if {
+                    let size = video.rtc_source().video_resolution();
+                    let fps = options.video_encoding.as_ref().map_or(0.0, |e| e.max_framerate);
+                    let fits = high_fits_receiver(size.width, size.height, fps);
+                    log::info!("screen H264 High eligible={fits} width={} height={} fps={fps} limit=5.0",
+                        size.width, size.height);
+                    fits
+                });
             #[cfg(target_arch = "wasm32")]
             let try_high = false;
             let mut high = Vec::new();
@@ -2062,12 +2096,6 @@ impl SessionInner {
         log::debug!("publisher_negotiation_needed: fast_publish={}", fast_publish);
 
         if fast_publish {
-            if self.negotiation_queue.waiting_for_answer.load(Ordering::Acquire) {
-                log::debug!("already waiting for answer, marking for retry");
-                let mut state = self.negotiation_queue.state.lock();
-                *state = NegotiationState::PendingRetry;
-                return;
-            }
             self.queue_negotiation();
         } else {
             self.debounce_negotiation();
@@ -2075,37 +2103,13 @@ impl SessionInner {
     }
 
     fn queue_negotiation(self: &Arc<Self>) {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || !self.negotiation_queue.request() {
             return;
         }
-        let mut state = self.negotiation_queue.state.lock();
-
-        match *state {
-            NegotiationState::Idle => {
-                if self.negotiation_queue.task_running.swap(true, Ordering::AcqRel) {
-                    log::debug!("queue_negotiation: task already running, marking for retry");
-                    *state = NegotiationState::PendingRetry;
-                    return;
-                }
-
-                log::debug!("queue_negotiation: starting new negotiation");
-                *state = NegotiationState::InProgress;
-                drop(state);
-
-                let session = self.clone();
-                livekit_runtime::spawn(async move {
-                    session.execute_negotiation_with_retry().await;
-                    session.negotiation_queue.task_running.store(false, Ordering::Release);
-                });
-            }
-            NegotiationState::InProgress => {
-                log::debug!("queue_negotiation: marking for retry");
-                *state = NegotiationState::PendingRetry;
-            }
-            NegotiationState::PendingRetry => {
-                log::debug!("queue_negotiation: already pending retry");
-            }
-        }
+        let session = self.clone();
+        livekit_runtime::spawn(async move {
+            session.execute_negotiation_with_retry().await;
+        });
     }
 
     async fn execute_negotiation_with_retry(self: &Arc<Self>) {
@@ -2153,23 +2157,8 @@ impl SessionInner {
                 }
             }
 
-            let mut state = self.negotiation_queue.state.lock();
-            if self.closed.load(Ordering::Acquire) {
-                *state = NegotiationState::Idle;
+            if !self.negotiation_queue.take_retry() {
                 break;
-            }
-            match *state {
-                NegotiationState::PendingRetry => {
-                    log::debug!("retrying negotiation");
-                    *state = NegotiationState::InProgress;
-                    drop(state);
-                    continue;
-                }
-                _ => {
-                    log::debug!("negotiation completed");
-                    *state = NegotiationState::Idle;
-                    break;
-                }
             }
         }
     }
@@ -2343,6 +2332,33 @@ mod tests {
     const RECV_ONLY_SUB: &str = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendonly\r\n";
     const VIDEO: &str = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=recvonly\r\n";
     const MULTI_SECTION: &str = "v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 102\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendrecv\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n";
+
+    #[test]
+    fn negotiation_requests_on_both_sides_of_worker_exit_are_serviced() {
+        let queue = NegotiationQueue::new();
+        assert!(queue.request());
+        queue.waiting_for_answer.store(true, Ordering::Release);
+        assert!(!queue.request());
+        queue.waiting_for_answer.store(false, Ordering::Release);
+        assert!(!queue.request());
+        assert!(queue.take_retry());
+        assert!(!queue.take_retry());
+        // A new request before the old task returns must launch a new task.
+        assert!(queue.request());
+        assert!(!queue.take_retry());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn high_requires_known_dimensions_and_level_five_capacity() {
+        assert!(high_fits_receiver(1920, 1080, 60.0));
+        assert!(high_fits_receiver(2560, 1440, 30.0));
+        assert!(!high_fits_receiver(2304, 1440, 60.0));
+        assert!(!high_fits_receiver(2560, 1440, 60.0));
+        assert!(!high_fits_receiver(3840, 2160, 15.0));
+        assert!(!high_fits_receiver(0, 1080, 60.0));
+        assert!(!high_fits_receiver(1280, 720, 0.0));
+    }
 
     #[test]
     fn start_bitrate_returns_once_on_the_first_video_answer() {
