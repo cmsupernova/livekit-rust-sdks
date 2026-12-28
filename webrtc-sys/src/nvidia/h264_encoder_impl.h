@@ -17,7 +17,6 @@
 #include <wrl/client.h>
 
 #include "livekit/d3d11_texture_buffer.h"
-#include "api/task_queue/task_queue_base.h"
 #endif
 
 #include "absl/container/inlined_vector.h"
@@ -105,19 +104,6 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
   bool StartEncoder(bool d3d11);
   int32_t DeliverPackets(std::vector<std::vector<uint8_t>>& packets,
                          uint64_t wait_us);
-#if defined(_WIN32)
-  int32_t DrainReady();
-  void ScheduleDrain();
-  // Only the encoder sequence owns a session. Delayed drains hold a weak
-  // token, invalidated before Release touches either the driver or callback.
-  struct OutputSession {
-    TaskQueueBase* queue;
-    bool scheduled = false;
-    bool retiring = false;
-  };
-  std::shared_ptr<OutputSession> output_session_;
-  std::atomic<bool> async_output_{false};
-#endif
   int32_t RuntimeFailure();
   void ConfigureEncodeParams();
 

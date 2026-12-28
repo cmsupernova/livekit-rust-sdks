@@ -208,7 +208,6 @@ fn main() {
                     .flag("/wd4996")
                     .flag("/wd4819");
 
-                println!("cargo:screen_nv_async=1");
                 println!("cargo:rustc-link-search=native={}", cuda_lib_dir.to_str().unwrap());
                 println!("cargo:rustc-link-lib=cuda");
 

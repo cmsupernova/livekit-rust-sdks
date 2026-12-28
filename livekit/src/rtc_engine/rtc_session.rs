@@ -20,11 +20,11 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
-use libwebrtc::{prelude::*, stats::RtcStats};
+use libwebrtc::{peer_connection::BitrateSettings, prelude::*, stats::RtcStats};
 use livekit_api::signal_client::{SignalClient, SignalEvent, SignalEvents};
 use livekit_datatrack::backend as dt;
 use livekit_protocol::{self as proto};
@@ -340,6 +340,70 @@ struct IceCandidateJson {
     pub candidate: String,
 }
 
+/// How long a start bitrate still describes the link while it waits for video.
+/// Covers slow ICE/TURN connects (`ICE_CONNECT_TIMEOUT` + `TRACK_PUBLISH_TIMEOUT`)
+/// while still expiring before a long-lived audio-only room adds video later.
+const BITRATE_SEED_FRESH: Duration = Duration::from_secs(30);
+
+/// libwebrtc caps a new connection at 2 Mbps until its first video answer
+/// (`WebRTC-PcFactoryDefaultBitrates`). A start bitrate set before then is
+/// clamped to 2 Mbps, and lifting the cap does not bring it back, so it is kept
+/// here and applied again after that answer.
+enum BitrateSeed {
+    AwaitingVideo(Option<(BitrateSettings, Instant)>),
+    VideoNegotiated,
+}
+
+impl BitrateSeed {
+    fn remember(&mut self, settings: BitrateSettings) {
+        if let Self::AwaitingVideo(seed) = self {
+            *seed = Some((settings, Instant::now()));
+        }
+    }
+
+    /// The seed to apply again, once, on the first answer that accepts video.
+    fn on_answer(&mut self, sdp: &str) -> Option<BitrateSettings> {
+        if !answer_accepts_video(sdp) {
+            return None;
+        }
+        match std::mem::replace(self, Self::VideoNegotiated) {
+            Self::AwaitingVideo(Some((settings, set_at)))
+                if settings.start_bitrate_bps.is_some()
+                    && set_at.elapsed() < BITRATE_SEED_FRESH =>
+            {
+                Some(settings)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// True if the answer accepts at least one outbound video section from this
+/// peer (port != 0, and neither `a=inactive` nor `a=sendonly`).
+fn answer_accepts_video(sdp: &str) -> bool {
+    let mut in_video = false;
+    let mut section_ok = false;
+
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("m=") {
+            if in_video && section_ok {
+                return true;
+            }
+            in_video = rest.starts_with("video ");
+            section_ok = in_video
+                && rest
+                    .strip_prefix("video ")
+                    .and_then(|r| r.split_whitespace().next())
+                    .is_some_and(|port| port != "0");
+        } else if in_video && matches!(line, "a=inactive" | "a=sendonly") {
+            section_ok = false;
+        }
+    }
+
+    in_video && section_ok
+}
+
 /// Fields shared with rtc_task and signal_task
 struct SessionInner {
     signal_client: Arc<SignalClient>,
@@ -387,6 +451,7 @@ struct SessionInner {
     emitter: SessionEmitter,
 
     options: EngineOptions,
+    bitrate_seed: Mutex<BitrateSeed>,
     negotiation_debouncer: Mutex<Option<Debouncer>>,
     negotiation_queue: NegotiationQueue,
 
@@ -477,7 +542,10 @@ impl RtcSession {
         // Applied before any media flows so the bandwidth estimator starts
         // from the caller's seed instead of the ~300 kbps libwebrtc default.
         // Best-effort: a failure here degrades to the default ramp-up.
+        // The start is clamped until the first video answer; see `BitrateSeed`.
+        let mut bitrate_seed = BitrateSeed::AwaitingVideo(None);
         if let Some(bitrate) = options.publisher_bitrate {
+            bitrate_seed.remember(bitrate);
             if let Err(err) = publisher_pc.peer_connection().set_bitrate(bitrate) {
                 log::warn!("failed to apply publisher bitrate settings: {:?}", err);
             }
@@ -558,6 +626,7 @@ impl RtcSession {
             closed: Default::default(),
             emitter,
             options,
+            bitrate_seed: Mutex::new(bitrate_seed),
             negotiation_debouncer: Default::default(),
             negotiation_queue: NegotiationQueue::new(),
             pending_requests: Default::default(),
@@ -693,6 +762,12 @@ impl RtcSession {
 
     pub fn publisher(&self) -> &PeerTransport {
         &self.inner.publisher_pc
+    }
+
+    pub fn set_publisher_bitrate(&self, settings: BitrateSettings) -> EngineResult<()> {
+        self.inner.publisher_pc.peer_connection().set_bitrate(settings)?;
+        self.inner.bitrate_seed.lock().remember(settings);
+        Ok(())
     }
 
     pub fn subscriber(&self) -> Option<&PeerTransport> {
@@ -1088,9 +1163,17 @@ impl SessionInner {
                     }
                 }
 
+                let answer_sdp = answer.sdp;
                 let answer =
-                    SessionDescription::parse(&answer.sdp, answer.r#type.parse().unwrap()).unwrap(); // Unwrap is ok, the server shouldn't give us an invalid sdp
+                    SessionDescription::parse(&answer_sdp, answer.r#type.parse().unwrap()).unwrap(); // Unwrap is ok, the server shouldn't give us an invalid sdp
                 self.publisher_pc.set_remote_description(answer).await?;
+                let seed = self.bitrate_seed.lock().on_answer(&answer_sdp);
+                if let Some(seed) = seed {
+                    match self.publisher_pc.peer_connection().set_bitrate(seed) {
+                        Ok(()) => log::info!("publisher start bitrate restored: {:?}", seed),
+                        Err(err) => log::warn!("failed to restore publisher bitrate: {:?}", err),
+                    }
+                }
                 if self.options.screen_demand_control {
                     let _ = self.emitter.send(SessionEvent::PublisherNegotiated);
                 }
@@ -1642,7 +1725,8 @@ impl SessionInner {
                         // Only opt-in screen senders should negotiate the new
                         // hardware profile. Keep Baseline in the offer.
                         if cfg!(any(target_os = "windows", target_os = "linux"))
-                            && sdp_fmtp_line.contains("profile-level-id=640c")
+                            && (sdp_fmtp_line.contains("profile-level-id=6400")
+                                || sdp_fmtp_line.contains("profile-level-id=640c"))
                             && sdp_fmtp_line.contains("packetization-mode=1")
                         {
                             if try_high {
@@ -1717,6 +1801,9 @@ impl SessionInner {
 
     async fn close(&self, reason: DisconnectReason) {
         self.closed.store(true, Ordering::Release);
+        // Unblock any in-flight publisher negotiation waiting for an answer so
+        // it exits immediately instead of holding SessionInner alive for 10s.
+        self.negotiation_queue.waker.notify_one();
 
         // Release ICE sockets before potentially blocked signaling I/O (#1335).
         self.publisher_pc.close();
@@ -1988,6 +2075,9 @@ impl SessionInner {
     }
 
     fn queue_negotiation(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let mut state = self.negotiation_queue.state.lock();
 
         match *state {
@@ -2020,14 +2110,26 @@ impl SessionInner {
 
     async fn execute_negotiation_with_retry(self: &Arc<Self>) {
         loop {
+            if self.closed.load(Ordering::Acquire) {
+                let mut state = self.negotiation_queue.state.lock();
+                *state = NegotiationState::Idle;
+                break;
+            }
+
             log::debug!("negotiating the publisher (fast mode)");
 
             self.negotiation_queue.waiting_for_answer.store(true, Ordering::Release);
 
             if let Err(err) = self.publisher_pc.create_and_send_offer(OfferOptions::default()).await
             {
-                log::error!("failed to negotiate the publisher: {:?}", err);
                 self.negotiation_queue.waiting_for_answer.store(false, Ordering::Release);
+                if self.closed.load(Ordering::Acquire) {
+                    log::debug!("publisher negotiation stopped while closing: {:?}", err);
+                    let mut state = self.negotiation_queue.state.lock();
+                    *state = NegotiationState::Idle;
+                    break;
+                }
+                log::error!("failed to negotiate the publisher: {:?}", err);
             } else {
                 log::debug!("offer sent, waiting for answer...");
 
@@ -2036,6 +2138,12 @@ impl SessionInner {
 
                 tokio::select! {
                     _ = self.negotiation_queue.waker.notified() => {
+                        if self.closed.load(Ordering::Acquire) {
+                            self.negotiation_queue.waiting_for_answer.store(false, Ordering::Release);
+                            let mut state = self.negotiation_queue.state.lock();
+                            *state = NegotiationState::Idle;
+                            break;
+                        }
                         log::debug!("answer received successfully");
                     }
                     _ = &mut timeout => {
@@ -2046,6 +2154,10 @@ impl SessionInner {
             }
 
             let mut state = self.negotiation_queue.state.lock();
+            if self.closed.load(Ordering::Acquire) {
+                *state = NegotiationState::Idle;
+                break;
+            }
             match *state {
                 NegotiationState::PendingRetry => {
                     log::debug!("retrying negotiation");
@@ -2063,6 +2175,9 @@ impl SessionInner {
     }
 
     fn debounce_negotiation(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let mut debouncer = self.negotiation_debouncer.lock();
 
         // call() returns an error if the debouncer has finished
@@ -2070,11 +2185,18 @@ impl SessionInner {
             let session = self.clone();
 
             *debouncer = Some(debouncer::debounce(PUBLISHER_NEGOTIATION_FREQUENCY, async move {
+                if session.closed.load(Ordering::Acquire) {
+                    return;
+                }
                 log::debug!("negotiating the publisher (debounced)");
                 if let Err(err) =
                     session.publisher_pc.create_and_send_offer(OfferOptions::default()).await
                 {
-                    log::error!("failed to negotiate the publisher: {:?}", err);
+                    if session.closed.load(Ordering::Acquire) {
+                        log::debug!("publisher negotiation stopped while closing: {:?}", err);
+                    } else {
+                        log::error!("failed to negotiate the publisher: {:?}", err);
+                    }
                 }
             }));
         }
@@ -2210,3 +2332,47 @@ macro_rules! make_rtc_config {
 
 make_rtc_config!(make_rtc_config_join, proto::JoinResponse);
 make_rtc_config!(make_rtc_config_reconnect, proto::ReconnectResponse);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DATA_ONLY: &str = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    const REJECTED: &str = "v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 102\r\n";
+    const INACTIVE: &str = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=inactive\r\n";
+    const RECV_ONLY_SUB: &str = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendonly\r\n";
+    const VIDEO: &str = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=recvonly\r\n";
+    const MULTI_SECTION: &str = "v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 102\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendrecv\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\n";
+
+    #[test]
+    fn start_bitrate_returns_once_on_the_first_video_answer() {
+        let settings =
+            BitrateSettings { start_bitrate_bps: Some(11_000_000), ..Default::default() };
+        let mut seed = BitrateSeed::AwaitingVideo(None);
+        seed.remember(settings);
+        assert_eq!(seed.on_answer(DATA_ONLY), None);
+        assert_eq!(seed.on_answer(REJECTED), None);
+        assert_eq!(seed.on_answer(INACTIVE), None);
+        assert_eq!(seed.on_answer(RECV_ONLY_SUB), None);
+        assert_eq!(seed.on_answer(VIDEO), Some(settings));
+        seed.remember(settings);
+        assert_eq!(seed.on_answer(VIDEO), None);
+    }
+
+    #[test]
+    fn multi_section_answer_finds_active_video() {
+        let settings =
+            BitrateSettings { start_bitrate_bps: Some(11_000_000), ..Default::default() };
+        let mut seed = BitrateSeed::AwaitingVideo(None);
+        seed.remember(settings);
+        assert_eq!(seed.on_answer(MULTI_SECTION), Some(settings));
+    }
+
+    #[test]
+    fn stale_start_bitrate_is_dropped() {
+        let settings = BitrateSettings { start_bitrate_bps: Some(5_000_000), ..Default::default() };
+        let Some(set_at) = Instant::now().checked_sub(BITRATE_SEED_FRESH) else { return };
+        let mut seed = BitrateSeed::AwaitingVideo(Some((settings, set_at)));
+        assert_eq!(seed.on_answer(VIDEO), None);
+    }
+}

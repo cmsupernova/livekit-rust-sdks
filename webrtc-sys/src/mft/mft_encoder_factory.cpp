@@ -70,9 +70,9 @@ std::unique_ptr<VideoEncoder> MftVideoEncoderFactory::Create(
         if (id == format.parameters.end())
           return nullptr;
         const auto profile = ParseH264ProfileLevelId(id->second.c_str());
-        if (!profile || profile->profile != H264Profile::kProfileConstrainedHigh)
+        if (!profile || !livekit::IsScreenHighProfile(profile->profile))
           return nullptr;
-        high_level = static_cast<uint8_t>(profile->level);
+        high_level = livekit::kScreenHighMaxLevel;
       }
       RTC_LOG(LS_INFO) << "Creating Windows MFT H264 candidate";
       return std::make_unique<MftH264EncoderImpl>(env, high_level);

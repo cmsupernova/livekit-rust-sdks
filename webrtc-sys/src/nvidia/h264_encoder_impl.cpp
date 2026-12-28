@@ -146,9 +146,11 @@ GUID H264ProfileToNvEncGuid(webrtc::H264Profile profile) {
     case H264Profile::kProfileMain:
       return NV_ENC_H264_PROFILE_MAIN_GUID;
     case H264Profile::kProfileConstrainedHigh:
-      return NV_ENC_H264_PROFILE_CONSTRAINED_HIGH_GUID;
     case H264Profile::kProfileHigh:
-      return NV_ENC_H264_PROFILE_HIGH_GUID;
+      // Real-time WebRTC runs progressive with 0 B-frames (frameIntervalP=1).
+      // Negotiated SDP uses High (6400xx) to match LiveKit server; request
+      // Constrained High from NVENC so the bitstream guarantees no B-slices.
+      return NV_ENC_H264_PROFILE_CONSTRAINED_HIGH_GUID;
     default:
       return NV_ENC_CODEC_PROFILE_AUTOSELECT_GUID;
   }
@@ -232,7 +234,7 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
     ReportError();
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
   }
-  if (profile_ == H264Profile::kProfileConstrainedHigh &&
+  if (livekit::IsScreenHighProfile(profile_) &&
       (inst->mode != VideoCodecMode::kScreensharing ||
        !livekit::ScreenHighEnabled()))
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
@@ -298,20 +300,7 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
   if (codec_.mode == VideoCodecMode::kScreensharing)
     d3d_ = OpenD3DInput();
   if (d3d_) {
-    auto* queue = TaskQueueBase::Current();
-    if (queue && !output_delay_ &&
-        (livekit::screen_experiment_flags().load(std::memory_order_relaxed) & 32u)) {
-      output_session_ = std::make_shared<OutputSession>(OutputSession{queue});
-      started = StartEncoder(true);
-      if (started && encoder_->EnableReadyOutput()) {
-        async_output_.store(true, std::memory_order_relaxed);
-      } else {
-        output_session_.reset();
-        encoder_.reset();
-        started = false;
-      }
-    }
-    if (!started) started = StartEncoder(true);
+    started = StartEncoder(true);
     if (started &&
         livekit::d3d_input_requested().load(std::memory_order_relaxed) ==
             d3d_->luid) {
@@ -321,7 +310,7 @@ int32_t NvidiaH264EncoderImpl::InitEncode(
       // Not tried on this adapter again until the app restarts, so a driver
       // that refuses it does not cost every later share a failed start.
       // An unsupported experimental profile says nothing about Baseline.
-      if (profile_ != H264Profile::kProfileConstrainedHigh)
+      if (!livekit::IsScreenHighProfile(profile_))
         livekit::d3d_input_failed().store(d3d_->luid, std::memory_order_relaxed);
       d3d_.reset();
     }
@@ -362,7 +351,7 @@ bool NvidiaH264EncoderImpl::StartEncoder(bool d3d11) {
     if (d3d11) {
       encoder_ = std::make_unique<NvEncoderD3D11>(
           d3d_->device.Get(), codec_.width, codec_.height, nv_format_,
-          output_session_ ? 3u : output_delay_);
+          output_delay_);
     } else
 #endif
     if (cu_memory_type_ == CU_MEMORYTYPE_DEVICE) {
@@ -374,11 +363,11 @@ bool NvidiaH264EncoderImpl::StartEncoder(bool d3d11) {
     }
     ConfigureEncodeParams();
     encoder_->CreateEncoder(&nv_initialize_params_);
-    if (profile_ == H264Profile::kProfileConstrainedHigh) {
+    if (livekit::IsScreenHighProfile(profile_)) {
       std::vector<uint8_t> header;
       encoder_->GetSequenceParams(header);
       if (!livekit::CheckConstrainedHigh(header.data(), header.size(),
-                                         static_cast<uint8_t>(level_), true)) {
+                                         livekit::kScreenHighMaxLevel, true)) {
         RTC_LOG(LS_ERROR) << "NVENC did not negotiate Constrained High";
         encoder_.reset();
         return false;
@@ -544,8 +533,6 @@ int32_t NvidiaH264EncoderImpl::RegisterEncodeCompleteCallback(
 
 int32_t NvidiaH264EncoderImpl::Release() {
 #if defined(_WIN32)
-  output_session_.reset();
-  async_output_.store(false, std::memory_order_relaxed);
   texture_input_.store(false, std::memory_order_relaxed);
   livekit::d3d_input_withdraw(instance_id_);
   if (encoder_ && runtime_failed_ &&
@@ -811,18 +798,6 @@ int32_t NvidiaH264EncoderImpl::Encode(
        frame_types->front() == VideoFrameType::kEmptyFrame))
     return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
 
-#if defined(_WIN32)
-  if (output_session_) {
-    if (output_session_->queue != TaskQueueBase::Current())
-      return RuntimeFailure();
-    const auto result = DrainReady();
-    if (result != WEBRTC_VIDEO_CODEC_OK) return result;
-    // Backpressure before mapping or copying. Preserve incoming key requests.
-    if (pending_frames_.size() >= 2 ||
-        (output_session_ && output_session_->retiring))
-      return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
-  }
-#endif
   const void* nv12_src = nullptr;
   uint32_t nv12_stride = 0;
 
@@ -972,12 +947,6 @@ int32_t NvidiaH264EncoderImpl::Encode(
       configuration_.key_frame_request = false;
       if (screen) last_screen_idr_us_ = now_us;
     }
-#if defined(_WIN32)
-    if (output_session_) {
-      ScheduleDrain();
-      return WEBRTC_VIDEO_CODEC_OK;
-    }
-#endif
     return DeliverPackets(bit_stream, encoder_->GetLastBitstreamWaitUs());
   } catch (const NVENCException& e) {
     // If MapResources or nvEncEncodePicture threw, no packet will ever come
@@ -1003,55 +972,6 @@ int32_t NvidiaH264EncoderImpl::Encode(
     return RuntimeFailure();
   }
 }
-
-#if defined(_WIN32)
-void NvidiaH264EncoderImpl::ScheduleDrain() {
-  if (!output_session_ || output_session_->scheduled || pending_frames_.empty()) return;
-  output_session_->scheduled = true;
-  std::weak_ptr<OutputSession> weak = output_session_;
-  output_session_->queue->PostDelayedHighPrecisionTask([this, weak]() {
-    if (weak.expired()) return;
-    output_session_->scheduled = false;
-    if (runtime_failed_ || !encoded_image_callback_) return;
-    if (DrainReady() == WEBRTC_VIDEO_CODEC_OK)
-      ScheduleDrain();
-  }, TimeDelta::Millis(1));
-}
-
-int32_t NvidiaH264EncoderImpl::DrainReady() {
-  if (pending_frames_.empty()) return WEBRTC_VIDEO_CODEC_OK;
-  const auto start = std::chrono::steady_clock::now();
-  const int64_t age = std::chrono::duration_cast<std::chrono::microseconds>(
-      start.time_since_epoch()).count() - pending_frames_.front().submit_us;
-  std::vector<std::vector<uint8_t>> packets;
-  try {
-    encoder_->TakeReady(packets, age >= 3000000);
-  } catch (const NVENCException& e) {
-    RTC_LOG(LS_ERROR) << "NVENC async output failed: " << e.what();
-    return RuntimeFailure();
-  }
-  // Stop admitting new pictures on a large delay. Once the FIFO empties
-  // this session can safely use the normal submit-and-wait path in place.
-  if (age > 150000) output_session_->retiring = true;
-  if (packets.empty()) return WEBRTC_VIDEO_CODEC_OK;
-  const auto now = std::chrono::steady_clock::now();
-  const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(now - start).count();
-  for (size_t i = 0; i < packets.size(); ++i) {
-    livekit::nvenc_note_wait(wait_us / packets.size());
-    livekit::nvenc_note_output(std::chrono::duration_cast<std::chrono::microseconds>(
-                                  now.time_since_epoch()).count());
-  }
-  if (DeliverPackets(packets, wait_us / packets.size()) != WEBRTC_VIDEO_CODEC_OK)
-    return RuntimeFailure();
-  if (output_session_->retiring && pending_frames_.empty()) {
-    encoder_->ResumeImmediateOutput();
-    output_session_.reset();
-    async_output_.store(false, std::memory_order_relaxed);
-    RTC_LOG(LS_WARNING) << "NVENC async retired after a long completion";
-  }
-  return WEBRTC_VIDEO_CODEC_OK;
-}
-#endif
 
 int32_t NvidiaH264EncoderImpl::DeliverPackets(
     std::vector<std::vector<uint8_t>>& bit_stream, uint64_t bitstream_wait_us) {
@@ -1098,9 +1018,9 @@ int32_t NvidiaH264EncoderImpl::DeliverPackets(
 int32_t NvidiaH264EncoderImpl::ProcessEncodedFrame(
     std::vector<uint8_t>& packet,
     const PendingFrame& meta) {
-  if (profile_ == H264Profile::kProfileConstrainedHigh &&
+  if (livekit::IsScreenHighProfile(profile_) &&
       !livekit::CheckConstrainedHigh(packet.data(), packet.size(),
-                                     static_cast<uint8_t>(level_), false)) {
+                                     livekit::kScreenHighMaxLevel, false)) {
     RTC_LOG(LS_ERROR) << "NVENC output violated Constrained High";
     return RuntimeFailure();
   }
@@ -1162,10 +1082,6 @@ VideoEncoder::EncoderInfo NvidiaH264EncoderImpl::GetEncoderInfo() const {
   info.supports_native_handle =
       texture_input_.load(std::memory_order_relaxed);
   info.implementation_name = "NVIDIA H264 Encoder";
-#if defined(_WIN32)
-  if (async_output_.load(std::memory_order_relaxed))
-    info.implementation_name += " (async)";
-#endif
   info.scaling_settings = VideoEncoder::ScalingSettings::kOff;
   info.is_hardware_accelerated = true;
   info.supports_simulcast = false;
