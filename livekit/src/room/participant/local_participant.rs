@@ -81,6 +81,55 @@ impl RpcState {
         }
     }
 }
+/// What publishing a track asks the server for, whatever its kind.
+fn track_request(
+    track: &LocalTrack,
+    options: &TrackPublishOptions,
+    encryption: EncryptionType,
+) -> proto::AddTrackRequest {
+    let mut req = proto::AddTrackRequest {
+        cid: track.rtc_track().id(),
+        name: track.name(),
+        r#type: proto::TrackType::from(track.kind()) as i32,
+        muted: track.is_muted(),
+        source: proto::TrackSource::from(options.source) as i32,
+        disable_dtx: !options.dtx,
+        disable_red: encryption != EncryptionType::None || !options.red,
+        encryption: proto::encryption::Type::from(encryption) as i32,
+        stream: options.stream.clone(),
+        ..Default::default()
+    };
+    if options.preconnect_buffer {
+        req.audio_features.push(proto::AudioTrackFeature::TfPreconnectBuffer as i32);
+    }
+    req
+}
+
+/// The audio part of a request, and how the track is encoded.
+fn audio_encoding(
+    track: &LocalAudioTrack,
+    options: &TrackPublishOptions,
+    req: &mut proto::AddTrackRequest,
+) -> RtpEncodingParameters {
+    if track.rtc_source().num_channels() == 2 {
+        req.stereo = true;
+        req.audio_features.push(proto::AudioTrackFeature::TfStereo as i32);
+    }
+    let encoding = options.audio_encoding.as_ref().unwrap_or(&options::audio::MUSIC.encoding);
+    RtpEncodingParameters { max_bitrate: Some(encoding.max_bitrate), ..Default::default() }
+}
+
+/// The same request and encoding `publish_track` makes for this track.
+pub(crate) fn audio_track_request(
+    track: &LocalAudioTrack,
+    options: &TrackPublishOptions,
+    encryption: EncryptionType,
+) -> (proto::AddTrackRequest, RtpEncodingParameters) {
+    let mut req = track_request(&LocalTrack::Audio(track.clone()), options, encryption);
+    let encoding = audio_encoding(track, options, &mut req);
+    (req, encoding)
+}
+
 struct LocalInfo {
     events: LocalEvents,
     encryption_type: EncryptionType,
@@ -297,24 +346,7 @@ impl LocalParticipant {
         track: LocalTrack,
         options: TrackPublishOptions,
     ) -> RoomResult<LocalTrackPublication> {
-        let disable_red = self.local.encryption_type != EncryptionType::None || !options.red;
-
-        let mut req = proto::AddTrackRequest {
-            cid: track.rtc_track().id(),
-            name: track.name(),
-            r#type: proto::TrackType::from(track.kind()) as i32,
-            muted: track.is_muted(),
-            source: proto::TrackSource::from(options.source) as i32,
-            disable_dtx: !options.dtx,
-            disable_red,
-            encryption: proto::encryption::Type::from(self.local.encryption_type) as i32,
-            stream: options.stream.clone(),
-            ..Default::default()
-        };
-
-        if options.preconnect_buffer {
-            req.audio_features.push(proto::AudioTrackFeature::TfPreconnectBuffer as i32);
-        }
+        let mut req = track_request(&track, &options, self.local.encryption_type);
 
         let screen_video =
             track.kind() == TrackKind::Video && options.source == TrackSource::Screenshare;
@@ -357,30 +389,35 @@ impl LocalParticipant {
                 }
             }
             LocalTrack::Audio(audio_track) => {
-                if audio_track.rtc_source().num_channels() == 2 {
-                    req.stereo = true;
-                    req.audio_features.push(proto::AudioTrackFeature::TfStereo as i32);
-                }
-                // Setup audio encoding
-                let audio_encoding =
-                    options.audio_encoding.as_ref().unwrap_or(&options::audio::MUSIC.encoding);
-
-                encodings.push(RtpEncodingParameters {
-                    max_bitrate: Some(audio_encoding.max_bitrate),
-                    ..Default::default()
-                });
+                encodings.push(audio_encoding(audio_track, &options, &mut req));
             }
         }
         let pending_screen = screen_demand.as_ref().map(|control| control.publishing());
-        let track_info = self.inner.rtc_engine.add_track(req).await?;
+        // A track the join carried is registered and negotiated already.
+        let joined = match &track {
+            LocalTrack::Audio(_) => self.inner.rtc_engine.take_join_track(&req.cid).await,
+            LocalTrack::Video(_) => None,
+        };
+        let (track_info, held_transceiver) = match joined {
+            Some((info, transceiver)) => (info, Some(transceiver)),
+            None => (self.inner.rtc_engine.add_track(req).await?, None),
+        };
+        let joined = held_transceiver.is_some();
         let publication = LocalTrackPublication::new(track_info.clone(), track.clone());
         track.update_info(track_info); // Update sid + source
 
         // set track for publication to listen mute/unmute events
         publication.set_track(Some(track.clone().into()));
 
-        let transceiver =
-            self.inner.rtc_engine.create_sender(track.clone(), options.clone(), encodings).await?;
+        let transceiver = match held_transceiver {
+            Some(transceiver) => transceiver,
+            None => {
+                self.inner
+                    .rtc_engine
+                    .create_sender(track.clone(), options.clone(), encodings)
+                    .await?
+            }
+        };
 
         if let LocalTrack::Video(video) = &track {
             video.set_screen_low_cap(low_cap);
@@ -390,7 +427,13 @@ impl LocalParticipant {
             control.published(publication.sid(), video.clone(), options.video_codec);
         }
 
-        self.inner.rtc_engine.publisher_negotiation_needed();
+        if !joined {
+            self.inner.rtc_engine.publisher_negotiation_needed();
+        } else if !track.is_muted() {
+            // The join registered it muted.
+            let unmute = proto::MuteTrackRequest { sid: publication.sid().into(), muted: false };
+            self.inner.rtc_engine.mute_track(unmute).await?;
+        }
 
         publication.update_publish_options(options);
         self.add_publication(TrackPublication::Local(publication.clone()));

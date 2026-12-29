@@ -15,6 +15,7 @@
 use bmrng::unbounded::UnboundedRequestReceiver;
 use futures_util::{Stream, StreamExt};
 use libwebrtc::{
+    audio_source::RtcAudioSource,
     native::frame_cryptor::EncryptionState,
     prelude::{
         BitrateSettings, ContinualGatheringPolicy, IceTransportsType, MediaStream,
@@ -51,12 +52,13 @@ pub use self::{
 pub use crate::rtc_engine::SimulateScenario;
 use crate::{
     e2ee::data_track::{DataTrackDecryptionProvider, DataTrackEncryptionProvider},
+    options::TrackPublishOptions,
     participant::ConnectionQuality,
     prelude::*,
     registered_audio_filter_plugins,
     rtc_engine::{
-        EngineError, EngineEvent, EngineEvents, EngineOptions, EngineResult, RtcEngine,
-        SessionStats, INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD,
+        lk_runtime::LkRuntime, EngineError, EngineEvent, EngineEvents, EngineOptions, EngineResult,
+        RtcEngine, SessionStats, INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD,
     },
 };
 
@@ -376,6 +378,35 @@ impl From<RoomSdkOptions> for SignalSdkOptions {
     }
 }
 
+/// An audio track to register with the join itself (`RoomOptions::join_track`).
+#[derive(Debug, Clone)]
+pub struct JoinTrack {
+    track: LocalAudioTrack,
+    options: TrackPublishOptions,
+    // A track runs on the threads of the runtime that made it, and with no room
+    // yet nothing else keeps that runtime alive for the room to share.
+    _runtime: Arc<LkRuntime>,
+}
+
+impl JoinTrack {
+    /// The track starts muted: the server drops an unmuted one that sends nothing.
+    pub fn new(name: &str, source: RtcAudioSource, options: TrackPublishOptions) -> Self {
+        let runtime = LkRuntime::instance();
+        let track = LocalAudioTrack::create_audio_track(name, source);
+        track.mute();
+        Self { track, options, _runtime: runtime }
+    }
+
+    /// The track to pass to `publish_track`, with the same options.
+    pub fn track(&self) -> LocalAudioTrack {
+        self.track.clone()
+    }
+
+    pub(crate) fn options(&self) -> TrackPublishOptions {
+        self.options.clone()
+    }
+}
+
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RoomOptions {
@@ -405,6 +436,14 @@ pub struct RoomOptions {
     /// seconds to ramp a high-bitrate screenshare), `min` floors the
     /// allocator, `max` caps it.
     pub publisher_bitrate: Option<BitrateSettings>,
+    /// Put this track in the first offer the join makes. Publishing it once the
+    /// room is up costs two more exchanges with the server, which is seconds
+    /// far from it. The track stays unpublished until the caller passes the
+    /// same one to `publish_track`, which then takes the place the join made.
+    ///
+    /// Not used without permission to publish the track, once it is unmuted, or
+    /// in an encrypted room. `publish_track` then works as it does without this.
+    pub join_track: Option<JoinTrack>,
 }
 
 impl Default for RoomOptions {
@@ -429,6 +468,7 @@ impl Default for RoomOptions {
             single_peer_connection: false,
             connect_timeout: SIGNAL_CONNECT_TIMEOUT,
             publisher_bitrate: None,
+            join_track: None,
         }
     }
 }
@@ -534,6 +574,10 @@ impl Room {
         signal_options.single_peer_connection = options.single_peer_connection;
         signal_options.connect_timeout = options.connect_timeout;
         let screen_demand_control = options.dynacast && options.screen_demand_control;
+        // An encrypted sender needs its frame cryptor before it may send.
+        // The original is kept so its runtime is the one the engine finds.
+        let given_track = options.join_track.take();
+        let join_track = given_track.clone().filter(|_| !e2ee_manager.enabled());
         let (rtc_engine, join_response, engine_events) = RtcEngine::connect(
             url,
             token,
@@ -546,6 +590,7 @@ impl Room {
                 publisher_bitrate: options.publisher_bitrate,
             },
             Some(e2ee_manager.clone()),
+            join_track,
         )
         .await?;
         let rtc_engine = Arc::new(rtc_engine);

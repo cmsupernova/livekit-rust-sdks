@@ -31,7 +31,7 @@ use crate::{
     id::ParticipantSid,
     options::TrackPublishOptions,
     prelude::LocalTrack,
-    room::DisconnectReason,
+    room::{DisconnectReason, JoinTrack},
     rtc_engine::{
         lk_runtime::LkRuntime,
         rtc_session::{RtcSession, SessionEvent, SessionEvents},
@@ -279,9 +279,10 @@ impl RtcEngine {
         token: &str,
         options: EngineOptions,
         e2ee_manager: Option<E2eeManager>,
+        join_track: Option<JoinTrack>,
     ) -> EngineResult<(Self, proto::JoinResponse, EngineEvents)> {
         let (inner, join_response, engine_events) =
-            EngineInner::connect(url, token, options, e2ee_manager).await?;
+            EngineInner::connect(url, token, options, e2ee_manager, join_track).await?;
         Ok((Self { inner }, join_response, engine_events))
     }
 
@@ -340,6 +341,15 @@ impl RtcEngine {
             (handle.session.clone(), _r_lock)
         };
         session.add_track(req).await
+    }
+
+    /// The place `RoomOptions::join_track` got for this track, if it is still held.
+    pub(crate) async fn take_join_track(
+        &self,
+        cid: &str,
+    ) -> Option<(proto::TrackInfo, RtpTransceiver)> {
+        let session = self.session();
+        session.take_join_track(cid).await
     }
 
     pub fn remove_track(&self, sender: RtpSender) -> EngineResult<()> {
@@ -422,6 +432,7 @@ impl EngineInner {
         token: &str,
         options: EngineOptions,
         e2ee_manager: Option<E2eeManager>,
+        join_track: Option<JoinTrack>,
     ) -> EngineResult<(Arc<Self>, proto::JoinResponse, EngineEvents)> {
         let lk_runtime = LkRuntime::instance();
         let max_retries = options.join_retries;
@@ -431,9 +442,11 @@ impl EngineInner {
                 let options = options.clone();
                 let lk_runtime = lk_runtime.clone();
                 let e2ee_manager = e2ee_manager.clone();
+                let join_track = join_track.clone();
                 async move {
                     let (session, join_response, session_events) =
-                        RtcSession::connect(url, token, options.clone(), e2ee_manager).await?;
+                        RtcSession::connect(url, token, options.clone(), e2ee_manager, join_track)
+                            .await?;
                     session.wait_pc_connection().await?;
 
                     let (engine_tx, engine_rx) = mpsc::unbounded_channel();
@@ -917,7 +930,7 @@ impl EngineInner {
             log::info!("publisher reconnect start bps: {:?}", settings.start_bitrate_bps);
         }
         let (new_session, join_response, session_events) =
-            RtcSession::connect(url, token, options, e2ee_manager).await?;
+            RtcSession::connect(url, token, options, e2ee_manager, None).await?;
 
         // On SignalRestarted, the room will try to unpublish the local tracks
         // NOTE: Doing operations that use rtc_session will not use the new one

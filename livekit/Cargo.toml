@@ -52,3 +52,4 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
 anyhow = "1.0.99"
 test-log = "0.2.18"
 test-case = "3.3"
+tokio-tungstenite = "0.20" # the stand-in server in tests/join_track_test.rs

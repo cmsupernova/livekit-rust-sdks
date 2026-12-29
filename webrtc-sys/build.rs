@@ -26,6 +26,8 @@ fn main() {
     println!("cargo:stream_sdk=1");
     // `CaptureError::Cancelled`: the person closed the system screen picker.
     println!("cargo:picker_cancel=1");
+    // `RoomOptions::join_track`: a mic that goes out with the join.
+    println!("cargo:join_track=1");
     if env::var("DOCS_RS").is_ok() {
         return;
     }

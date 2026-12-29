@@ -44,6 +44,7 @@ use tokio::sync::{
 use super::pending::Pending;
 use super::{rtc_events, EngineError, EngineOptions, EngineResult, SimulateScenario};
 use crate::{
+    e2ee::EncryptionType,
     id::ParticipantIdentity,
     rtc_engine::dc_sender::{DataChannelSender, DataChannelSenderOptions},
     utils::{
@@ -56,7 +57,9 @@ use crate::{
     id::ParticipantSid,
     options::TrackPublishOptions,
     prelude::TrackKind,
-    room::{e2ee::manager::E2eeManager, DisconnectReason},
+    room::{
+        e2ee::manager::E2eeManager, participant::audio_track_request, DisconnectReason, JoinTrack,
+    },
     rtc_engine::{
         lk_runtime::LkRuntime,
         peer_transport::PeerTransport,
@@ -430,6 +433,35 @@ fn high_fits_receiver(width: u32, height: u32, fps: f64) -> bool {
     blocks > 0 && blocks <= 22_080 && fps > 0.0 && (blocks as f64) * fps <= 589_824.0
 }
 
+/// What the server said to a track registered with the join.
+#[derive(Clone)]
+enum JoinReply {
+    Waiting,
+    Published(proto::TrackInfo),
+    Failed,
+}
+
+/// A track that went out in the join's first offer, held until `publish_track`
+/// takes it.
+struct HeldTrack {
+    cid: String,
+    transceiver: RtpTransceiver,
+    reply: watch::Receiver<JoinReply>,
+}
+
+/// Whether the join may carry this track. An unmuted track that sends nothing
+/// is dropped by the server after 30 seconds; a muted one can wait.
+fn may_join_with(request: &proto::AddTrackRequest, join_response: &proto::JoinResponse) -> bool {
+    request.muted
+        && join_response.participant.as_ref().and_then(|p| p.permission.as_ref()).is_some_and(
+            |grant| {
+                grant.can_publish
+                    && (grant.can_publish_sources.is_empty()
+                        || grant.can_publish_sources.contains(&request.source))
+            },
+        )
+}
+
 /// Fields shared with rtc_task and signal_task
 struct SessionInner {
     signal_client: Arc<SignalClient>,
@@ -445,6 +477,7 @@ struct SessionInner {
     mid_to_track_id: Mutex<HashMap<String, String>>,
 
     pending_tracks: Pending<String, proto::TrackInfo>,
+    join_track: Mutex<Option<HeldTrack>>,
 
     // Publisher data channels
     // used to send data to other participants (The SFU forwards the messages)
@@ -534,6 +567,7 @@ impl RtcSession {
         token: &str,
         options: EngineOptions,
         e2ee_manager: Option<E2eeManager>,
+        join_track: Option<JoinTrack>,
     ) -> EngineResult<(Self, proto::JoinResponse, SessionEvents)> {
         let (emitter, session_events) = mpsc::unbounded_channel();
 
@@ -632,6 +666,7 @@ impl RtcSession {
             single_pc_mode,
             mid_to_track_id: Mutex::new(HashMap::new()),
             pending_tracks: Default::default(),
+            join_track: Default::default(),
             lossy_dc,
             lossy_dc_buffered_amount_low_threshold: AtomicU64::new(
                 INITIAL_BUFFERED_AMOUNT_LOW_THRESHOLD,
@@ -680,6 +715,9 @@ impl RtcSession {
         // In single PC mode (or with fast_publish), trigger initial negotiation
         // This matches JS SDK behavior: if (!this.subscriberPrimary || joinResponse.fastPublish) { this.negotiate(); }
         if single_pc_mode || join_response.fast_publish || !subscriber_primary {
+            if let Some(join_track) = join_track {
+                inner.hold_join_track(join_track, &join_response, close_rx).await;
+            }
             inner.publisher_negotiation_needed();
         }
 
@@ -710,6 +748,10 @@ impl RtcSession {
 
     pub async fn add_track(&self, req: proto::AddTrackRequest) -> EngineResult<proto::TrackInfo> {
         self.inner.add_track(req).await
+    }
+
+    pub async fn take_join_track(&self, cid: &str) -> Option<(proto::TrackInfo, RtpTransceiver)> {
+        self.inner.take_join_track(cid).await
     }
 
     pub async fn mute_track(&self, req: proto::MuteTrackRequest) -> EngineResult<()> {
@@ -1669,8 +1711,20 @@ impl SessionInner {
     }
 
     async fn add_track(&self, req: proto::AddTrackRequest) -> EngineResult<proto::TrackInfo> {
+        self.add_track_then(req, || {}).await
+    }
+
+    /// `add_track`, calling `sent` once the request is on its way to the server.
+    async fn add_track_then(
+        &self,
+        req: proto::AddTrackRequest,
+        sent: impl FnOnce(),
+    ) -> EngineResult<proto::TrackInfo> {
         let cid = req.cid.clone();
-        let send = self.signal_client.send(proto::signal_request::Message::AddTrack(req));
+        let send = async {
+            self.signal_client.send(proto::signal_request::Message::AddTrack(req)).await;
+            sent();
+        };
         match livekit_runtime::timeout(
             TRACK_PUBLISH_TIMEOUT,
             self.pending_tracks.request(cid, send),
@@ -1683,6 +1737,75 @@ impl SessionInner {
                 "track publication timed out, no response received from the server".into(),
             )),
         }
+    }
+
+    /// Register a track and add it to the publisher, so the join's first offer
+    /// carries it. The server reads one participant's messages in order: the
+    /// registration has to be sent before the offer, not answered before it.
+    async fn hold_join_track(
+        self: &Arc<Self>,
+        join: JoinTrack,
+        join_response: &proto::JoinResponse,
+        mut close_rx: watch::Receiver<bool>,
+    ) {
+        let (track, options) = (join.track(), join.options());
+        let (request, encoding) = audio_track_request(&track, &options, EncryptionType::None);
+        if !may_join_with(&request, join_response) {
+            return;
+        }
+        let cid = request.cid.clone();
+        let transceiver =
+            match self.create_sender(LocalTrack::Audio(track), options, vec![encoding]).await {
+                Ok(transceiver) => transceiver,
+                Err(err) => {
+                    log::warn!("the join goes out without its track: {:?}", err);
+                    return;
+                }
+            };
+
+        let (reply_tx, reply) = watch::channel(JoinReply::Waiting);
+        *self.join_track.lock() = Some(HeldTrack { cid, transceiver, reply });
+        let (sent_tx, sent_rx) = oneshot::channel();
+        let session = self.clone();
+        livekit_runtime::spawn(async move {
+            let added = session.add_track_then(request, || {
+                let _ = sent_tx.send(());
+            });
+            let reply = tokio::select! {
+                added = added => match added {
+                    Ok(info) => JoinReply::Published(info),
+                    Err(err) => {
+                        log::warn!("the join's track was not registered: {:?}", err);
+                        JoinReply::Failed
+                    }
+                },
+                _ = close_rx.changed() => JoinReply::Failed,
+            };
+            let _ = reply_tx.send(reply);
+        });
+        let _ = sent_rx.await;
+    }
+
+    /// The registration and sender the join made for this track, once the server
+    /// has answered. None means publish it the ordinary way.
+    async fn take_join_track(&self, cid: &str) -> Option<(proto::TrackInfo, RtpTransceiver)> {
+        let mut reply =
+            self.join_track.lock().as_ref().filter(|held| held.cid == cid)?.reply.clone();
+        // A caller that gives up here leaves the place held for its next try.
+        let reply = match reply.wait_for(|reply| !matches!(reply, JoinReply::Waiting)).await {
+            Ok(reply) => reply.clone(),
+            Err(_) => JoinReply::Failed,
+        };
+        let held = self.join_track.lock().take_if(|held| held.cid == cid)?;
+        if let JoinReply::Published(info) = reply {
+            return Some((info, held.transceiver));
+        }
+        if let Err(err) =
+            self.publisher_pc.peer_connection().remove_track(held.transceiver.sender())
+        {
+            log::warn!("failed to remove the join's unused sender: {:?}", err);
+        }
+        None
     }
 
     fn remove_track(&self, sender: RtpSender) -> EngineResult<()> {
@@ -1835,6 +1958,7 @@ impl SessionInner {
 
     async fn close(&self, reason: DisconnectReason) {
         self.closed.store(true, Ordering::Release);
+        self.join_track.lock().take();
         // Unblock any in-flight publisher negotiation waiting for an answer so
         // it exits immediately instead of holding SessionInner alive for 10s.
         self.negotiation_queue.waker.notify_one();
