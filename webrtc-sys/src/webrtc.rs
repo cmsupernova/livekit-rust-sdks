@@ -61,6 +61,12 @@ pub mod ffi {
         pub delta_wait_us: u64,
         pub delta_wait_max_us: u64,
         pub delta_wait_frames: u64,
+        /// Keyframes sent, with the sum and worst of their QP and their total
+        /// size.
+        pub key_frames: u64,
+        pub key_qp_sum: u64,
+        pub key_qp_max: u64,
+        pub key_bytes: u64,
         /// Extra NVENC output surfaces currently configured, so a measurement
         /// window records which arm of an A/B produced it.
         pub output_delay: u64,

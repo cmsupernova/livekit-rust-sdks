@@ -250,6 +250,10 @@ livekit_ffi::NvencTiming nvenc_timing_take() {
       c.delta_wait_max_us.exchange(0, std::memory_order_relaxed);
   out.delta_wait_frames =
       c.delta_wait_frames.exchange(0, std::memory_order_relaxed);
+  out.key_frames = c.key_frames.exchange(0, std::memory_order_relaxed);
+  out.key_qp_sum = c.key_qp_sum.exchange(0, std::memory_order_relaxed);
+  out.key_qp_max = c.key_qp_max.exchange(0, std::memory_order_relaxed);
+  out.key_bytes = c.key_bytes.exchange(0, std::memory_order_relaxed);
   // Not drained: it describes the configuration this window ran under.
   out.output_delay = livekit::nvenc_output_delay().load(std::memory_order_relaxed);
   return out;

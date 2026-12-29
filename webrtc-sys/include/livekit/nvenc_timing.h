@@ -91,7 +91,7 @@ struct NvencTimingCounters {
   std::atomic<uint64_t> frame_age_frames{0};
   // Actual encoded picture type, classified after the H.264 bitstream is
   // returned. This includes periodic GOP IDRs (which are not marked in the
-  // input pic params), so it can answer whether the 2 s keyframe cadence is
+  // input pic params), so it can answer whether the scheduled keyframes are
   // responsible for the observed wait spikes.
   std::atomic<uint64_t> key_wait_us{0};
   std::atomic<uint64_t> key_wait_max_us{0};
@@ -99,6 +99,12 @@ struct NvencTimingCounters {
   std::atomic<uint64_t> delta_wait_us{0};
   std::atomic<uint64_t> delta_wait_max_us{0};
   std::atomic<uint64_t> delta_wait_frames{0};
+  // What the keyframes looked like. One squeezed keyframe is a visible burst
+  // of noise, but vanishes in an average QP over 60 frames.
+  std::atomic<uint64_t> key_frames{0};
+  std::atomic<uint64_t> key_qp_sum{0};
+  std::atomic<uint64_t> key_qp_max{0};
+  std::atomic<uint64_t> key_bytes{0};
 };
 
 // Extra NVENC output surfaces (`nExtraOutputDelay`). 0 = fully serialized:
@@ -455,6 +461,23 @@ inline void nvenc_note_frame_type_wait(uint64_t wait_us, bool keyframe) {
   while (wait_us > previous &&
          !maximum.compare_exchange_weak(previous, wait_us,
                                         std::memory_order_relaxed)) {
+  }
+}
+
+// `qp` is negative when the bitstream parser found none.
+inline void nvenc_note_keyframe(int qp, uint64_t bytes) {
+  if (qp < 0) {
+    return;
+  }
+  NvencTimingCounters& c = nvenc_timing();
+  const uint64_t value = static_cast<uint64_t>(qp);
+  c.key_frames.fetch_add(1, std::memory_order_relaxed);
+  c.key_qp_sum.fetch_add(value, std::memory_order_relaxed);
+  c.key_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  uint64_t previous = c.key_qp_max.load(std::memory_order_relaxed);
+  while (value > previous &&
+         !c.key_qp_max.compare_exchange_weak(previous, value,
+                                             std::memory_order_relaxed)) {
   }
 }
 

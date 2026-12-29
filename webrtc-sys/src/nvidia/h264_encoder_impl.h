@@ -29,6 +29,7 @@
 #include "modules/video_coding/codecs/h264/include/h264.h"
 #include "modules/video_coding/svc/scalable_video_controller.h"
 #include "modules/video_coding/utility/quality_scaler.h"
+#include "nvenc_live_rates.h"
 
 namespace webrtc {
 
@@ -72,6 +73,9 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
                  const std::vector<VideoFrameType>* frame_types) override;
 
   void SetRates(const RateControlParameters& rc_parameters) override;
+
+  // Called on the encoder queue, like Encode.
+  void OnPacketLossRateUpdate(float packet_loss_rate) override;
 
   EncoderInfo GetEncoderInfo() const override;
 
@@ -158,7 +162,7 @@ class NvidiaH264EncoderImpl : public VideoEncoder {
   std::deque<PendingFrame> pending_frames_;
   uint32_t output_delay_ = 0;
   uint32_t screen_profile_ = 2;
-  int64_t last_screen_idr_us_ = 0;
+  livekit::ScreenIdrTimer screen_idr_;
   CUcontext cu_context_;
   CUmemorytype cu_memory_type_;
   CUarray cu_scaled_array_;
